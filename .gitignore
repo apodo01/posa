@@ -1,0 +1,55 @@
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# Android folder
+android/
+
+# IDEs & Editors
+.idea/
+*.iml
+.vscode/
+
+# Build & Test outputs
+coverage/
+build/
+.cxx/
+.kotlin/
+dist/
+web-build/
+*.tsbuildinfo
+
+# Dependencies
+node_modules/
+
+# Expo & Metro
+.expo/
+expo-env.d.ts
+.metro-health-check*
+
+# Secrets & Local Environment
+.env
+.env*.local
+.env/
+local.properties
+
+# Keys & Certificates
+*.jks
+*.p8
+*.p12
+*.key
+*.pem
+*.keystore
+*.mobileprovision
+
+# Debug logs & temp files
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Native & temporary entries
+*.orig.*
+app-example

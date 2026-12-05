@@ -1,0 +1,16 @@
+{
+  "name": "ws-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal WebSocket relay for cross-device messaging",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "start:dev": "node server.js --host 0.0.0.0 --port 8080"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

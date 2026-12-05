@@ -1,0 +1,33 @@
+{
+  "cli": {
+    "version": ">= 16.6.1",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk",
+        "gradleCommand": ":app:assembleDebug",
+        "ndk": "30.0.16248370"
+      }
+    },
+    "preview": {
+      "distribution": "internal",
+      "android": {
+        "ndk": "30.0.16248370"
+      }
+    },
+    "production": {
+      "android": {
+        "buildType": "apk",
+        "ndk": "30.0.16248370"
+      },
+      "autoIncrement": true
+    }
+  },
+  "submit": {
+    "production": {}
+  }
+}

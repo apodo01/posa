@@ -1,0 +1,136 @@
+{
+  "broadcasts": [
+    {
+      "id": 1,
+      "type": "randomNumber",
+      "number": "095",
+      "at": 1759964294314,
+      "receivedAt": 1759964351249,
+      "ip": "::ffff:192.168.1.2"
+    },
+    {
+      "id": 2,
+      "type": "test",
+      "value": "hello",
+      "at": 1234567890,
+      "receivedAt": 1760919121592,
+      "ip": "127.0.0.1"
+    },
+    {
+      "id": 3,
+      "type": "test",
+      "message": "Hello from curl",
+      "at": 1234567890,
+      "receivedAt": 1760923147700,
+      "ip": "127.0.0.1"
+    },
+    {
+      "id": 4,
+      "type": "randomNumber",
+      "number": "123",
+      "at": 1234567890123,
+      "receivedAt": 1760923259762,
+      "ip": "192.168.1.7"
+    },
+    {
+      "id": 5,
+      "type": "randomNumber",
+      "number": "021",
+      "at": 1760923474491,
+      "receivedAt": 1760923531406,
+      "ip": "192.168.1.2"
+    },
+    {
+      "id": 6,
+      "type": "randomNumber",
+      "number": "999",
+      "at": 1234567890124,
+      "receivedAt": 1760923698937,
+      "ip": "192.168.1.7"
+    },
+    {
+      "id": 7,
+      "type": "randomNumber",
+      "number": "174",
+      "at": 1760923737690,
+      "receivedAt": 1760923794684,
+      "ip": "192.168.1.2"
+    },
+    {
+      "id": 8,
+      "type": "randomNumber",
+      "number": "168",
+      "at": 1760923778492,
+      "receivedAt": 1760923835470,
+      "ip": "192.168.1.2"
+    },
+    {
+      "id": 9,
+      "type": "liveInput",
+      "items": [
+        {
+          "number": "200",
+          "price": 52,
+          "isComplete": true
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        },
+        {
+          "number": "",
+          "price": null,
+          "isComplete": false
+        }
+      ],
+      "at": 1760923907893,
+      "receivedAt": 1760923964847,
+      "ip": "192.168.1.2"
+    },
+    {
+      "id": 10,
+      "type": "randomNumber",
+      "number": "107",
+      "at": 1760923922163,
+      "receivedAt": 1760923979127,
+      "ip": "192.168.1.2"
+    }
+  ],
+  "nextId": 10
+}

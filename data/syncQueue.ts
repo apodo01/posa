@@ -1,0 +1,166 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+// Queue operation types
+export type OperationType = 'create' | 'update' | 'delete';
+
+// Structure for a queued operation
+export interface QueuedOperation<T> {
+  id: string;
+  type: OperationType;
+  timestamp: number;
+  data?: T;
+}
+
+// Keys for AsyncStorage
+const SYNC_QUEUE_KEY = 'sync_queue';
+const SYNC_STATUS_KEY = 'sync_status';
+
+/**
+ * SyncQueue manages operations that need to be synchronized with the cloud
+ * when the device is offline or when operations fail
+ */
+export class SyncQueue<T> {
+  private queue: QueuedOperation<T>[] = [];
+  private isSyncing: boolean = false;
+  private queueKey: string;
+  private loadPromise: Promise<void>;
+
+  constructor(queueKey: string = 'sync_queue') {
+    this.queueKey = queueKey;
+    this.loadPromise = this.loadQueue();
+  }
+
+  async waitUntilLoaded(): Promise<void> {
+    await this.loadPromise;
+  }
+
+  /**
+   * Load the queue from AsyncStorage
+   */
+  private async loadQueue(): Promise<void> {
+    try {
+      const queueData = await AsyncStorage.getItem(this.queueKey);
+      if (queueData) {
+        this.queue = JSON.parse(queueData);
+      }
+    } catch (error) {
+      console.error(`Failed to load sync queue (${this.queueKey}):`, error);
+    }
+  }
+
+  /**
+   * Save the queue to AsyncStorage
+   */
+  private async saveQueue(): Promise<void> {
+    try {
+      await AsyncStorage.setItem(this.queueKey, JSON.stringify(this.queue));
+    } catch (error) {
+      console.error(`Failed to save sync queue (${this.queueKey}):`, error);
+    }
+  }
+
+  /**
+   * Add an operation to the queue
+   */
+  async addToQueue(type: OperationType, id: string, data?: T): Promise<void> {
+    await this.waitUntilLoaded();
+    this.queue = this.queue.filter(operation => !(operation.id === id && operation.type === type));
+    this.queue.push({
+      id,
+      type,
+      timestamp: Date.now(),
+      data,
+    });
+    await this.saveQueue();
+    await this.updateSyncStatus(false);
+  }
+
+  /**
+   * Get all operations in the queue
+   */
+  getQueue(): QueuedOperation<T>[] {
+    return [...this.queue];
+  }
+
+  /**
+   * Remove an operation from the queue
+   */
+  async removeFromQueue(id: string, type: OperationType): Promise<void> {
+    await this.waitUntilLoaded();
+    this.queue = this.queue.filter(
+      (op) => !(op.id === id && op.type === type)
+    );
+    await this.saveQueue();
+    
+    // If queue is empty, update sync status
+    if (this.queue.length === 0) {
+      await this.updateSyncStatus(true);
+    }
+  }
+
+  /**
+   * Clear the entire queue
+   */
+  async clearQueue(): Promise<void> {
+    await this.waitUntilLoaded();
+    this.queue = [];
+    await this.saveQueue();
+    await this.updateSyncStatus(true);
+  }
+
+  /**
+   * Update the sync status
+   */
+  async updateSyncStatus(isSynced: boolean): Promise<void> {
+    try {
+      await AsyncStorage.setItem(
+        SYNC_STATUS_KEY,
+        JSON.stringify({
+          isSynced,
+          lastSyncAttempt: Date.now(),
+          pendingOperations: this.queue.length,
+        })
+      );
+    } catch (error) {
+      console.error('Failed to update sync status:', error);
+    }
+  }
+
+  /**
+   * Get the current sync status
+   */
+  async getSyncStatus(): Promise<{
+    isSynced: boolean;
+    lastSyncAttempt: number;
+    pendingOperations: number;
+  }> {
+    try {
+      const status = await AsyncStorage.getItem(SYNC_STATUS_KEY);
+      if (status) {
+        return JSON.parse(status);
+      }
+    } catch (error) {
+      console.error('Failed to get sync status:', error);
+    }
+
+    return {
+      isSynced: this.queue.length === 0,
+      lastSyncAttempt: 0,
+      pendingOperations: this.queue.length,
+    };
+  }
+
+  /**
+   * Set the syncing state
+   */
+  setSyncing(isSyncing: boolean): void {
+    this.isSyncing = isSyncing;
+  }
+
+  /**
+   * Check if currently syncing
+   */
+  isSyncingNow(): boolean {
+    return this.isSyncing;
+  }
+}
