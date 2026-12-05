@@ -95,7 +95,11 @@ function isBroadcastPayload(value: unknown): value is BroadcastPayload {
   }
 
   if (payload.type === 'scanResult') {
-    return typeof payload.isWin === 'boolean' &&
+    const hasMessage = typeof payload.message === 'string';
+    const hasWinStatus = typeof payload.isWin === 'boolean';
+    return (hasMessage || hasWinStatus) &&
+      (payload.message === undefined || hasMessage) &&
+      (payload.isWin === undefined || hasWinStatus || (payload.isWin === null && hasMessage)) &&
       (payload.ticketId === undefined || typeof payload.ticketId === 'string') &&
       (payload.payout === undefined || (typeof payload.payout === 'number' && Number.isFinite(payload.payout)));
   }

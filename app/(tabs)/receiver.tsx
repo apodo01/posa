@@ -175,9 +175,18 @@ export default function ReceiverScreen() {
           <Text style={[
             styles.value,
             isLandscape && styles.valueLandscape,
-            last.isWin ? styles.winValue : styles.loseValue
+            last.isWin === true
+              ? styles.winValue
+              : last.isWin === false
+                ? styles.loseValue
+                : { color: AppPalette.primary }
           ]}>
-            {last.isWin ? '🎉 WINNER!' : '❌ NOT WINNER'}
+            {last.message ||
+              (last.isWin === true
+                ? '🎉 WINNER!'
+                : last.isWin === false
+                  ? '❌ NOT WINNER'
+                  : 'Scan result')}
           </Text>
           {typeof last.payout === 'number' && (
             <Text style={[styles.meta, isLandscape && styles.metaLandscape]}>

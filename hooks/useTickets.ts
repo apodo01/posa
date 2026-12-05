@@ -1,26 +1,13 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Ticket } from '../models/Ticket';
 import { ticketRepository } from '../data/ticketRepository';
-import * as Crypto from 'expo-crypto';
+import { authStore } from '../services/auth/store';
+import { generateQRData } from '../services/qrService';
 
 export function useTickets() {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
-
-  // Generate QR data (moved to top level)
-  const generateQRData = async (ticket: Ticket): Promise<string> => {
-    const hash = await Crypto.digestStringAsync(
-      Crypto.CryptoDigestAlgorithm.SHA256,
-      `${ticket.ticketId}-${ticket.code || 'no-ref'}-${Date.now()}`
-    );
-    return JSON.stringify({
-      ticketId: ticket.ticketId,
-      code: ticket.code,
-      verificationHash: hash,
-      timestamp: new Date().toISOString()
-    });
-  };
 
   // Load tickets
   const loadTickets = useCallback(async () => {
@@ -73,8 +60,10 @@ export function useTickets() {
   const createTicket = useCallback(async (ticket: Ticket) => {
     try {
       setError(null);
-      const qrData = await generateQRData(ticket);
-      const newTicket = await ticketRepository.createTicket({ ...ticket, qrData });
+      const session = authStore.getSession();
+      const ticketWithUserCode = { ...ticket, code: session.code || ticket.code || '' };
+      const qrData = await generateQRData(ticketWithUserCode);
+      const newTicket = await ticketRepository.createTicket({ ...ticketWithUserCode, qrData });
       return newTicket;
     } catch (err) {
       setError(err instanceof Error ? err : new Error('Failed to create ticket'));

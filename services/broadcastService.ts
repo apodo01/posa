@@ -4,7 +4,8 @@
 export type ScanResultPayload = {
   type: 'scanResult';
   ticketId?: string;
-  isWin: boolean;
+  message?: string;
+  isWin?: boolean | null;
   payout?: number; // in DH
   at: number; // epoch ms
 };

@@ -4,6 +4,7 @@ import { useOrientation } from '@/hooks/useOrientation';
 import { createTicketTimestamp, formatTicketDate, Ticket } from '@/models/Ticket';
 import { createEmptyTicketUsers } from '@/models/ticketusers';
 import { authStore } from '@/services/auth/store';
+import { createTicketQrPayload } from '@/services/qrService';
 import { broadcastService } from '@/services/broadcastService';
 import { AppPalette } from '@/constants/Colors';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -139,8 +140,8 @@ export default function HomeScreen() {
                     flex: 1;
                   }
                   .qr-container img {
-                    width: 15mm;
-                    height: 15mm;
+                    width: 20mm;
+                    height: 20mm;
                     border: 0.5px solid #000;
                   }
                   .contact-container {
@@ -851,11 +852,12 @@ const isValidCell = (row: number, col: number) => {
       try {
         const { ticketRepository } = await import('@/data/ticketRepository');
         
+        let savedTicket: Ticket;
         if (modifyingTicket) {
-          await ticketRepository.updateTicket(ticket);
+          savedTicket = await ticketRepository.updateTicket(ticket);
           setToastMessage('Ticket updated successfully!');
         } else {
-          await ticketRepository.createTicket(ticket);
+          savedTicket = await ticketRepository.createTicket(ticket);
           setToastMessage('Ticket created successfully!');
         }
 
@@ -866,14 +868,7 @@ const isValidCell = (row: number, col: number) => {
 
         // Store QR payload for this ticket (non-invasive, does not change existing logic)
         try {
-          const qrPayload = JSON.stringify({
-            ticketId: ticket.ticketId,
-            timestamp: ticket.timestamp,
-            date: ticket.date,
-            code: ticket.code,
-            userName: ticket.userName,
-          });
-          await AsyncStorage.setItem(`qr:${ticket.ticketId}`, qrPayload);
+          await AsyncStorage.setItem(`qr:${savedTicket.ticketId}`, createTicketQrPayload(savedTicket));
         } catch (e) {
           // Silent fail; do not affect existing behavior
           console.warn('Failed to store QR payload', e);
@@ -885,7 +880,7 @@ const isValidCell = (row: number, col: number) => {
         setToastVisible(true);
 
         // Print the ticket using PDF printing
-        setPrintingTicket(ticket);
+        setPrintingTicket(savedTicket);
       } catch (error) {
         console.error('Failed to save ticket:', error);
         setToastMessage('Failed to save ticket. Please try again.');

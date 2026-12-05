@@ -1,5 +1,5 @@
 import { ticketRepository } from '@/data/ticketRepository';
-import type { Ticket } from '@/models/Ticket';
+import type { Ticket, TicketItem } from '@/models/Ticket';
 import { ra9mRabee7Service } from '@/services/ra9mRabee7Service';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { MaterialIcons } from '@expo/vector-icons';
@@ -7,9 +7,14 @@ import { Camera, CameraView } from 'expo-camera';
 import { useRouter } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { broadcastService } from '@/services/broadcastService';
+import { broadcastService, type ScanResultPayload } from '@/services/broadcastService';
 import { useOrientation } from '@/hooks/useOrientation';
 import { AppPalette } from '@/constants/Colors';
+import {
+  isValidTicketId,
+  ticketFromQrPayload,
+  ticketItemsFromQrPayload,
+} from '@/services/qrService';
 
 // ----- Soft security helpers (backward-compatible) -----
 type EncodingGlobals = typeof globalThis & {
@@ -86,6 +91,7 @@ export default function QrScreen() {
   const [resultText, setResultText] = useState<string>('');
   const [resultTimestamp, setResultTimestamp] = useState<string>('');
   const [lastTicket, setLastTicket] = useState<Ticket | null>(null);
+  const [reusableItems, setReusableItems] = useState<TicketItem[] | null>(null);
   const router = useRouter();
   const [isWin, setIsWin] = useState<boolean | null>(null);
   const [payoutAmount, setPayoutAmount] = useState<number | null>(null);
@@ -100,9 +106,44 @@ export default function QrScreen() {
   // Basic guards to reduce abuse surface
   const isLikelyUrl = (s: string) => /^(https?:\/\/|mailto:|ftp:\/\/|tel:|javascript:|data:|file:)/i.test(s.trim());
   const MAX_QR_LENGTH = 2048; // hard cap to avoid huge inputs
-  const isValidISODate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d);
-  const isValidTicketId = (id: string) => /^T\d{10,}$/.test(id); // our tickets are timestamp-based like T<epoch>
+  const normalizeTicketDate = (date: string): string | null => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) return date;
+    const dayFirst = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(date);
+    if (!dayFirst) return null;
+    const [, day, month, year] = dayFirst;
+    const parsed = new Date(Number(year), Number(month) - 1, Number(day));
+    if (
+      parsed.getFullYear() !== Number(year) ||
+      parsed.getMonth() !== Number(month) - 1 ||
+      parsed.getDate() !== Number(day)
+    ) {
+      return null;
+    }
+    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  };
   const sanitizeText = (t: string) => (isLikelyUrl(t) || /:\/\//i.test(t)) ? 'Ticket Machi Diali' : t;
+  const publishScanResult = async (
+    message: string,
+    details: Omit<ScanResultPayload, 'type' | 'message' | 'at'> = {},
+  ) => {
+    try {
+      await broadcastService.publish({
+        type: 'scanResult',
+        message,
+        ...details,
+        at: Date.now(),
+      });
+    } catch (error) {
+      console.warn('Failed to broadcast QR scan result', error);
+    }
+  };
+  const showScanMessage = async (
+    message: string,
+    details: Omit<ScanResultPayload, 'type' | 'message' | 'at'> = {},
+  ) => {
+    setResultText(message);
+    await publishScanResult(message, details);
+  };
 
   // Permission handling
   useEffect(() => {
@@ -115,11 +156,13 @@ export default function QrScreen() {
   const handleBarcodeScanned = async ({ data }: { data: string }) => {
     setScanned(true);
     setCameraActive(false); // Auto-off after scan
+    setLastTicket(null);
+    setReusableItems(null);
 
     try {
       // 1) coarse input checks
       if (!data || typeof data !== 'string' || data.length > MAX_QR_LENGTH || isLikelyUrl(data)) {
-        setResultText('Ticket Machi Diali');
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -134,7 +177,7 @@ export default function QrScreen() {
       try {
         payload = JSON.parse(raw);
       } catch {
-        setResultText('Ticket Machi Diali');
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -143,7 +186,7 @@ export default function QrScreen() {
       }
 
       if (!payload || typeof payload !== 'object') {
-        setResultText('Ticket Machi Diali');
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -168,7 +211,7 @@ export default function QrScreen() {
             AsyncStorage.setItem('pairing:channel', nextChannel),
             AsyncStorage.setItem('pairing:deviceId', nextDeviceId),
           ]);
-          setResultText('Paired successfully');
+          await showScanMessage('Paired successfully');
           setResultTimestamp(new Date().toLocaleString());
           setLastTicket(null);
           setIsWin(null);
@@ -181,17 +224,19 @@ export default function QrScreen() {
 
       // 3) Strictly whitelist accepted fields
       const payloadTicketIdRaw: string | undefined = typeof payload.ticketId === 'string' ? payload.ticketId : undefined;
-      const payloadRefRaw: string | undefined = typeof payload.reference === 'string' ? payload.reference : undefined;
+      const payloadCodeRaw: string | undefined =
+        typeof payload.code === 'string' ? payload.code :
+        (typeof payload.reference === 'string' ? payload.reference : undefined);
       const payloadTimestamp: number | undefined = typeof payload.timestamp === 'number' ? payload.timestamp : undefined;
       const payloadDate: string | undefined = typeof payload.date === 'string' ? payload.date : undefined;
       const payloadSig: string | undefined = typeof payload.sig === 'string' ? payload.sig : undefined;
       // Canonicalize/trim to defeat whitespace/unicode tricks
       const payloadTicketId = payloadTicketIdRaw ? String(payloadTicketIdRaw).trim() : undefined;
-      const payloadRef = payloadRefRaw ? String(payloadRefRaw).trim() : undefined;
+      const payloadCode = payloadCodeRaw ? String(payloadCodeRaw).trim() : undefined;
 
       // Must have valid ticketId format
       if (!payloadTicketId || !isValidTicketId(payloadTicketId)) {
-        setResultText('Ticket Machi Diali');
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -221,8 +266,8 @@ export default function QrScreen() {
       } catch {}
 
       // Optional fields sanity checks
-      if (payloadDate && !isValidISODate(payloadDate)) {
-        setResultText('Ticket Machi Diali');
+      if (payloadDate && !normalizeTicketDate(payloadDate)) {
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -230,11 +275,14 @@ export default function QrScreen() {
         return;
       }
 
+      const qrItems = ticketItemsFromQrPayload(payload);
+      if (qrItems) setReusableItems(qrItems);
+
       // Optional signature verification (soft, no behavior change on failure)
       let isVerified = false;
       try {
         if (payloadSig && PUBLIC_KEY_PEM) {
-          const canon = [payloadTicketId, payloadDate || '', String(payloadTimestamp || ''), payloadRef || ''].join('|');
+          const canon = [payloadTicketId, payloadDate || '', String(payloadTimestamp || ''), payloadCode || ''].join('|');
           isVerified = await verifySignatureECDSA(canon, payloadSig, PUBLIC_KEY_PEM);
         }
       } catch {}
@@ -250,7 +298,7 @@ export default function QrScreen() {
 
       if (!ticket) {
         // Unknown or fake ticket id
-        setResultText('Ticket Machi Diali');
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -260,15 +308,15 @@ export default function QrScreen() {
 
       // Ownership/match checks (basic anti-fraud)
       if (!constantTimeEq(payloadTicketId, String(ticket.ticketId || '').trim())) {
-        setResultText('Ticket Machi Diali');
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
         setPayoutAmount(null);
         return;
       }
-      if (payloadRef && !constantTimeEq(payloadRef, String(ticket.code || '').trim())) {
-        setResultText('Ticket Machi Diali');
+      if (payloadCode && !constantTimeEq(payloadCode, String(ticket.code || '').trim())) {
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -277,7 +325,7 @@ export default function QrScreen() {
       }
       if (payloadTimestamp && ticket.timestamp && Math.abs(payloadTimestamp - ticket.timestamp) > 1000 * 60 * 60 * 24 * 30) {
         // If provided, timestamp must be reasonably close (30 days window)
-        setResultText('Ticket Machi Diali');
+        await showScanMessage('Ticket Machi Diali');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
@@ -285,12 +333,32 @@ export default function QrScreen() {
         return;
       }
 
+      const ticketFromQr = ticketFromQrPayload(ticket, payload);
+      if (!ticketFromQr) {
+        await showScanMessage('Ticket Machi Diali');
+        setResultTimestamp(new Date().toLocaleString());
+        setLastTicket(null);
+        setIsWin(null);
+        setPayoutAmount(null);
+        return;
+      }
+      ticket = ticketFromQr;
+      setReusableItems(
+        qrItems ??
+          (ticket.items && ticket.items.length > 0
+            ? ticket.items.map(item => ({ number: String(item.number), price: Number(item.price) }))
+            : ticket.numbers.map((number, index) => ({
+                number: String(number),
+                price: Number(ticket!.prices[index] || '0'),
+                }))),
+      );
+
       // Always display timestamp (prefer ticket.timestamp, fallback to payload.timestamp)
       const tsSource = (ticket.timestamp ?? payloadTimestamp);
       const tsText = tsSource ? new Date(tsSource).toLocaleString() : new Date().toLocaleString();
       setResultTimestamp(tsText);
       // Determine winning number for the ticket date (ISO YYYY-MM-DD)
-      const dateISO = (ticket.date || payloadDate || '').toString();
+      const dateISO = normalizeTicketDate((ticket.date || payloadDate || '').toString());
       let winningNumber: string | null = null;
       try {
         if (dateISO) {
@@ -312,9 +380,8 @@ export default function QrScreen() {
       } catch (e) {
         console.warn('Failed to load winning number for QR check', e);
       }
-
       if (!winningNumber) {
-        setResultText('باقي ملعبت');
+        await showScanMessage('باقي ملعبت', { ticketId: ticket.ticketId, isWin: null });
         setLastTicket(ticket);
         setIsWin(null);
         setPayoutAmount(null);
@@ -341,36 +408,27 @@ export default function QrScreen() {
         setResultText(`Ticket wins: ${payout.toFixed(2)} DH`);
         setIsWin(true);
         setPayoutAmount(payout);
-        // Broadcast to receiver placeholder
-        try {
-          await broadcastService.publish({
-            type: 'scanResult',
-            ticketId: ticket.ticketId,
-            isWin: true,
-            payout,
-            at: Date.now(),
-          });
-        } catch {}
+        await publishScanResult(`Ticket Raba7: ${payout.toFixed(2)} DH`, {
+          ticketId: ticket.ticketId,
+          isWin: true,
+          payout,
+        });
       } else {
         setResultText('Ticket Marab7chi');
         setIsWin(false);
         setPayoutAmount(0);
-        try {
-          await broadcastService.publish({
-            type: 'scanResult',
-            ticketId: ticket.ticketId,
-            isWin: false,
-            payout: 0,
-            at: Date.now(),
-          });
-        } catch {}
+        await publishScanResult('Ticket Marab7chi', {
+          ticketId: ticket.ticketId,
+          isWin: false,
+          payout: 0,
+        });
       }
       // Keep last valid ticket for prefill action
       setLastTicket(ticket);
     } catch (err) {
       console.warn('Invalid QR payload', err);
       // Display external QR content and timestamp instead of failing silently
-      setResultText('Ticket Machi Diali');
+      await showScanMessage('Ticket Machi Diali');
       setResultTimestamp(new Date().toLocaleString());
       // do not show the content to avoid potential phishing/leakage
       setLastTicket(null);
@@ -437,6 +495,8 @@ export default function QrScreen() {
             onPress={() => {
               setScanned(false);
               setCameraActive(true);
+              setLastTicket(null);
+              setReusableItems(null);
             }}
           >
             <Text style={styles.buttonText}>SCAN NEW CODE</Text>
@@ -444,7 +504,7 @@ export default function QrScreen() {
         )}
 
         {/* 3awdom: Prefill HomeScreen with items only */}
-        {lastTicket && (
+        {(lastTicket || reusableItems?.some(item => item.number.trim() && item.price > 0)) && (
           <TouchableOpacity
             style={[styles.button, styles.reuseButton]}
             onPress={() => {
@@ -457,10 +517,14 @@ export default function QrScreen() {
                     text: 'Yes',
                     onPress: () => {
                       try {
-                        // Normalize items from ticket (support legacy arrays)
-                        const items = (lastTicket.items && lastTicket.items.length > 0)
-                          ? lastTicket.items.map(i => ({ number: String(i.number), price: Number(i.price) }))
-                          : lastTicket.numbers.map((num, idx) => ({ number: String(num), price: Number(lastTicket.prices[idx] || '0') }));
+                        const items = reusableItems?.length
+                          ? reusableItems
+                          : lastTicket?.items && lastTicket.items.length > 0
+                            ? lastTicket.items.map(item => ({ number: String(item.number), price: Number(item.price) }))
+                            : (lastTicket?.numbers || []).map((number, index) => ({
+                                number: String(number),
+                                price: Number(lastTicket?.prices[index] || '0'),
+                              }));
                         // Filter valid
                         const validItems = items.filter(i => i.number && !isNaN(i.price) && i.price > 0).slice(0, 10);
                         const payload = JSON.stringify(validItems);

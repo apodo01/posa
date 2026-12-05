@@ -1,6 +1,18 @@
 import { decodeBlePayload, encodeBlePayload, parseBlePacket } from '../utils/bleProtocol';
 
 describe('BLE message protocol', () => {
+  it('transfers scan messages without requiring a win status', () => {
+    const payload = {
+      type: 'scanResult' as const,
+      message: 'Ticket Machi Diali',
+      at: 123456,
+    };
+    const packets = encodeBlePayload(payload, 7);
+    const bytes = packets.flatMap(packet => parseBlePacket(packet)?.bytes ?? []);
+
+    expect(decodeBlePayload(bytes)).toEqual(payload);
+  });
+
   it('chunks and reconstructs a Unicode payload', () => {
     const payload = {
       type: 'liveInput' as const,

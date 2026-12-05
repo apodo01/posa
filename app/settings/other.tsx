@@ -120,6 +120,8 @@ export default function OtherSettingsScreen() {
                         { number: '01', price: 10 },
                         { number: '02', price: 20 },
                       ],
+                      numbers: ['01', '02'],
+                      prices: ['10', '20'],
                       total: '30.00',
                       userName: 'Test User',
                       code: '12345',

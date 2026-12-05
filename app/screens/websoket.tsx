@@ -48,12 +48,12 @@ export default function WebsoketScreen() {
       const message: WebSocketMessage = {
         type: payload.type as MessageType,
         value: payload.type === 'randomNumber' ? payload.number :
-               payload.type === 'scanResult' ? JSON.stringify({
+               payload.type === 'scanResult' ? (payload.message ?? JSON.stringify({
                  ticketId: payload.ticketId,
                  isWin: payload.isWin,
                  payout: payload.payout,
                  at: payload.at
-               }) :
+               })) :
                payload.type === 'liveInput' ? JSON.stringify({
                  items: payload.items,
                  at: payload.at
@@ -189,7 +189,10 @@ export default function WebsoketScreen() {
               broadcastService.publish({
                 type: 'scanResult',
                 ticketId: parsed.ticketId,
-                isWin: !!parsed.isWin,
+                message: typeof parsed.message === 'string' ? parsed.message : undefined,
+                isWin: typeof parsed.isWin === 'boolean' || parsed.isWin === null
+                  ? parsed.isWin
+                  : undefined,
                 payout: typeof parsed.payout === 'number' ? parsed.payout : undefined,
                 at: Number(parsed.at) || data.timestamp
               }).catch(() => {});

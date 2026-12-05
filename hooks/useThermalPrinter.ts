@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import type { Ticket } from '../models/Ticket';
+import { createTicketQrPayload } from '../services/qrService';
 
 const RNPrinter = require('@poriyaalar/react-native-thermal-receipt-printer').default;
 
@@ -50,7 +52,7 @@ export const useThermalPrinter = () => {
     }
   };
 
-  const printTicket = async (ticket: any) => {
+  const printTicket = async (ticket: Ticket) => {
     if (!connectedDevice) {
       throw new Error('No printer connected');
     }
@@ -88,18 +90,18 @@ export const useThermalPrinter = () => {
       }
       if (ticket.code) {
         await RNPrinter.printText(`Code: ${ticket.code}\n`);
-        // Print QR code for the ticket code (if method exists)
-        try {
-          if (typeof RNPrinter.printQRCode === 'function') {
-            await RNPrinter.printQRCode(ticket.code);
-          } else {
-            // Fallback: Print QR code reference as text
-            await RNPrinter.printText(`QR Code: ${ticket.code}\n`);
-          }
-        } catch (qrError) {
-          console.warn('[ThermalPrinter] QR code printing not available:', qrError);
-          await RNPrinter.printText(`QR Code: ${ticket.code}\n`);
+      }
+
+      const qrPayload = createTicketQrPayload(ticket);
+      try {
+        if (typeof RNPrinter.printQRCode === 'function') {
+          await RNPrinter.printQRCode(qrPayload);
+        } else {
+          await RNPrinter.printText(`QR data: ${qrPayload}\n`);
         }
+      } catch (qrError) {
+        console.warn('[ThermalPrinter] QR code printing not available:', qrError);
+        await RNPrinter.printText(`QR data: ${qrPayload}\n`);
       }
 
       await RNPrinter.printText('\n\n');

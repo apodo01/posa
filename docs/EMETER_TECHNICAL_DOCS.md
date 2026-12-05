@@ -41,7 +41,8 @@ The Emeter App must broadcast three types of messages:
 {
   type: 'scanResult',
   ticketId?: string,
-  isWin: boolean,
+  message?: string, // Result text shown on both devices
+  isWin?: boolean | null,
   payout?: number, // in DH (Dirhams)
   at: number       // epoch timestamp in milliseconds
 }
@@ -280,6 +281,7 @@ Send new broadcast message (admin only)
 {
   "type": "scanResult",
   "ticketId": "TICKET-123",
+  "message": "Ticket Raba7: 100.50 DH",
   "isWin": true,
   "payout": 100.50,
   "channel": "default"

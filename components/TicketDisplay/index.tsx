@@ -11,6 +11,7 @@ import QRCode from 'react-native-qrcode-svg';
 import * as Sharing from 'expo-sharing';
 import ViewShot, { type ViewShotRef } from 'react-native-view-shot';
 import { AppPalette } from '@/constants/Colors';
+import { createTicketQrPayload } from '@/services/qrService';
 
 interface TicketDisplayProps {
   ticket: Ticket;
@@ -125,14 +126,8 @@ export function TicketDisplay({
           <View style={styles.footerRow}>
             <View style={styles.qrContainer}>
               <QRCode
-                value={JSON.stringify({
-                  ticketId: ticket.ticketId,
-                  timestamp: ticket.timestamp,
-                  date: ticket.date,
-                  code: ticket.code,
-                  userName: ticket.userName,
-                })}
-                size={84}
+                value={createTicketQrPayload(ticket)}
+                size={104}
               />
             </View>
             <View style={styles.contactContainer}>
