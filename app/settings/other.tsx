@@ -59,7 +59,13 @@ export default function OtherSettingsScreen() {
   };
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+      showsVerticalScrollIndicator
+    >
       <View style={styles.buttonContainer}>
         <Text style={styles.fetchDescription}>
           Fetch {isAdmin ? 'tickets' : 'your tickets'} for a selected date.
@@ -167,11 +173,12 @@ const styles = StyleSheet.create({
     maxWidth: 760,
     alignSelf: 'center',
     padding: 12,
-    paddingVertical: 20,
+    paddingTop: 8,
+    paddingBottom: 24,
   },
   subtitle: { fontSize: 14, color: AppPalette.mutedText },
   buttonContainer: {
-    marginTop: 16,
+    marginTop: 4,
     paddingHorizontal: 16,
   },
   fetchDescription: {

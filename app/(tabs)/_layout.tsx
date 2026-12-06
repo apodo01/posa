@@ -7,10 +7,13 @@ import TabBarBackground from '@/components/ui/TabBarBackground';
 import { Colors } from '@/constants/Colors';
 import { useColorScheme } from '@/hooks/useColorScheme';
 import { useOrientation } from '@/hooks/useOrientation';
+import { usePathname } from 'expo-router';
 
 export default function TabLayout() {
   const colorScheme = useColorScheme();
   const orientation = useOrientation();
+  const pathname = usePathname();
+  const isHome = pathname === '/' || pathname === '/index';
 
   return (
     <Tabs
@@ -18,7 +21,7 @@ export default function TabLayout() {
         tabBarActiveTintColor: Colors[colorScheme ?? 'light'].tint,
         headerShown: false,
         tabBarBackground: TabBarBackground,
-        tabBarStyle: Platform.select({
+        tabBarStyle: !isHome ? { display: 'none' } : Platform.select({
           ios: orientation === 'landscape' ? {} : { position: 'absolute' },
           default: {},
         }),

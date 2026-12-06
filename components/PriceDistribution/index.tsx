@@ -11,6 +11,7 @@ import { formatTicketDate, Ticket } from '../../models/Ticket';
 import { authStore } from '../../services/auth/store';
 import { fetchPriceDistribution, savePriceDistributionToCloud } from '../../services/priceDistributionService';
 import { ra9mRabee7Service } from '../../services/ra9mRabee7Service';
+import { CloudSync } from '@/services/cloudSync';
 import { ThemedText } from '../ThemedText';
 import { DailyPriceDistribution, PriceDenomination, PriceSheet, TicketNumber } from './types';
 import { buildDailyListPdfFilename, buildDailyListPdfHtml, calculateTicketPayout, getTicketColumns, getTicketWinType } from './printUtils';
@@ -347,7 +348,18 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
   useFocusEffect(
     useCallback(() => {
       void loadWinningNumber();
-    }, [loadWinningNumber])
+      const targetDate = [
+        selectedDate.getFullYear(),
+        String(selectedDate.getMonth() + 1).padStart(2, '0'),
+        String(selectedDate.getDate()).padStart(2, '0'),
+      ].join('-');
+      const unsubscribe = CloudSync.subscribeToAgendaChanges(change => {
+        if (!change?.date || change.date.slice(0, 10) !== targetDate) return;
+        setWinningNumber(change.eventType === 'DELETE' ? null : change.number ?? null);
+        setWinningNumberLoading(false);
+      });
+      return unsubscribe;
+    }, [loadWinningNumber, selectedDate])
   );
 
   // Process tickets and sync to cloud

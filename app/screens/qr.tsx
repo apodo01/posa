@@ -380,8 +380,17 @@ export default function QrScreen() {
       } catch (e) {
         console.warn('Failed to load winning number for QR check', e);
       }
+      const items = (ticket.items && ticket.items.length > 0)
+        ? ticket.items.map(i => ({ number: String(i.number).trim(), price: Number(i.price) }))
+        : ticket.numbers.map((num, idx) => ({ number: String(num).trim(), price: Number(ticket!.prices[idx] || '0') }));
+      const totalStake = items.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
       if (!winningNumber) {
-        await showScanMessage('باقي ملعبت', { ticketId: ticket.ticketId, isWin: null });
+        await showScanMessage('باقي ملعبت', {
+          ticketId: ticket.ticketId,
+          isWin: null,
+          items,
+          totalStake,
+        });
         setLastTicket(ticket);
         setIsWin(null);
         setPayoutAmount(null);
@@ -392,10 +401,6 @@ export default function QrScreen() {
       // Compute payout for this single ticket (mirror PriceDistribution logic)
       const norm = (s: string) => s.padStart(3, '0');
       const wn = norm(winningNumber);
-      const items = (ticket.items && ticket.items.length > 0)
-        ? ticket.items.map(i => ({ number: String(i.number).trim(), price: Number(i.price) }))
-        : ticket.numbers.map((num, idx) => ({ number: String(num).trim(), price: Number(ticket!.prices[idx] || '0') }));
-
       let payout = 0;
       for (const it of items) {
         if (!it.number || !it.price || isNaN(it.price) || it.price <= 0) continue;
@@ -412,6 +417,9 @@ export default function QrScreen() {
           ticketId: ticket.ticketId,
           isWin: true,
           payout,
+          winningNumber,
+          items,
+          totalStake,
         });
       } else {
         setResultText('Ticket Marab7chi');
@@ -421,6 +429,9 @@ export default function QrScreen() {
           ticketId: ticket.ticketId,
           isWin: false,
           payout: 0,
+          winningNumber,
+          items,
+          totalStake,
         });
       }
       // Keep last valid ticket for prefill action

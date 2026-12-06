@@ -7,6 +7,12 @@ import * as Network from 'expo-network';
 import { SupabaseSync } from './supabaseSync_new';
 import { authStore } from './auth/store';
 
+export interface AgendaRealtimeChange {
+  eventType: 'INSERT' | 'UPDATE' | 'DELETE';
+  date?: string;
+  number?: string;
+}
+
 function getLocalDateString(date: Date): string {
   return [
     date.getFullYear(),
@@ -16,6 +22,9 @@ function getLocalDateString(date: Date): string {
 }
 
 class CloudSyncService {
+  private agendaChangeListeners = new Set<(change?: AgendaRealtimeChange) => void>();
+  private agendaChangeChannel: ReturnType<typeof supabase.channel> | null = null;
+
   // -------------------------------------------------
   //  Connectivity helper
   // -------------------------------------------------
@@ -181,27 +190,60 @@ class CloudSyncService {
     };
   }
 
-  subscribeToAgendaChanges(onChange: () => void): () => void {
-    const channel = supabase
-      .channel("agenda-numbers-changes")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "agenda_numbers" },
-        () => onChange()
-      )
-      .subscribe((status, error) => {
-        if (status === "SUBSCRIBED") {
-          onChange();
-        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-          console.error("[CloudSync] Agenda realtime subscription failed:", status, error);
-        }
-      });
+  subscribeToAgendaChanges(onChange: (change?: AgendaRealtimeChange) => void): () => void {
+    this.agendaChangeListeners.add(onChange);
 
+    if (!this.agendaChangeChannel) {
+      let subscriptionInterrupted = false;
+      this.agendaChangeChannel = supabase
+        .channel("agenda-numbers-changes")
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "agenda_numbers" },
+          payload => {
+            const next = payload.new as { date?: string } | null;
+            const previous = payload.old as { date?: string } | null;
+            this.notifyAgendaChangeListeners({
+              eventType: payload.eventType as AgendaRealtimeChange['eventType'],
+              date: next?.date ?? previous?.date,
+              number: next?.number as string | undefined,
+            });
+          },
+        )
+        .subscribe((status, error) => {
+          if (status === "SUBSCRIBED") {
+            // Re-fetch once after the channel rejoins so missed changes are caught up.
+            if (subscriptionInterrupted) {
+              subscriptionInterrupted = false;
+              this.notifyAgendaChangeListeners();
+            }
+            return;
+          }
+
+          if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+            subscriptionInterrupted = true;
+            // A normal websocket close is recovered by Realtime's built-in rejoin.
+            // Keep the reconnect quiet; the SUBSCRIBED callback above refreshes state.
+            if (error?.message === "socket closed: 1000") return;
+            console.error("[CloudSync] Agenda realtime subscription failed:", status, error);
+          }
+        });
+    }
+
+    // Keep one app-wide channel alive and remove screen listeners independently.
     return () => {
-      void supabase.removeChannel(channel).catch(error => {
-        console.error("[CloudSync] Failed to remove agenda realtime subscription:", error);
-      });
+      this.agendaChangeListeners.delete(onChange);
     };
+  }
+
+  private notifyAgendaChangeListeners(change?: AgendaRealtimeChange): void {
+    for (const listener of this.agendaChangeListeners) {
+      try {
+        listener(change);
+      } catch (error) {
+        console.error("[CloudSync] Agenda change listener failed:", error);
+      }
+    }
   }
 
   async saveMonthlyAgenda(agenda: MonthlyAgenda): Promise<MonthlyAgenda> {

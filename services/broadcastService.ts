@@ -7,6 +7,9 @@ export type ScanResultPayload = {
   message?: string;
   isWin?: boolean | null;
   payout?: number; // in DH
+  winningNumber?: string;
+  items?: LiveInputItem[];
+  totalStake?: number;
   at: number; // epoch ms
 };
 

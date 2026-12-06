@@ -779,6 +779,10 @@ const isValidCell = (row: number, col: number) => {
 
       const ticketTimestamp = modifyingTicket ? now.getTime() : createTicketTimestamp();
       const ticketDate = new Date(ticketTimestamp);
+      // Sundays have no ticketing day; assign Sunday tickets to the next Monday.
+      if (ticketDate.getDay() === 0) {
+        ticketDate.setDate(ticketDate.getDate() + 1);
+      }
       const ticketId = modifyingTicket ? modifyingTicket.ticketId : String(ticketTimestamp);
 
       // Calculate total from items array to ensure consistency

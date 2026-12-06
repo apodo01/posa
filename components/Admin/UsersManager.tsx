@@ -1,6 +1,6 @@
 import { authStore } from '@/services/auth/store';
 import React, { useEffect, useState } from 'react';
-import { Alert, FlatList, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Alert, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { AppPalette } from '@/constants/Colors';
 
 export default function UsersManager() {
@@ -90,7 +90,12 @@ export default function UsersManager() {
   };
 
   return (
-    <View style={styles.wrap}>
+    <ScrollView
+      style={styles.wrap}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+    >
       <Text style={styles.title}>Users & Permissions</Text>
       <Text style={styles.desc}>Register 3-digit codes and 4-digit PINs for regular users. Admin code is 001 (managed separately).</Text>
 
@@ -161,12 +166,8 @@ export default function UsersManager() {
       )}
 
       <Text style={styles.subTitle}>Registered Users</Text>
-      <FlatList
-        data={users}
-        keyExtractor={(item) => item.code}
-        ListEmptyComponent={<Text style={styles.empty}>No users yet.</Text>}
-        renderItem={({ item }) => (
-          <View style={styles.userRow}>
+      {users.length === 0 ? <Text style={styles.empty}>No users yet.</Text> : users.map(item => (
+        <View key={item.code} style={styles.userRow}>
             <View style={{ flex: 1 }}>
               <Text style={styles.userCode}>{item.code}</Text>
               {(item as any).userName && <Text style={styles.userMeta}>Name: {(item as any).userName}</Text>}
@@ -181,15 +182,15 @@ export default function UsersManager() {
             <TouchableOpacity disabled={busy} onPress={() => onRemove(item.code)} style={styles.deleteBtn}>
               <Text style={styles.deleteText}>Remove</Text>
             </TouchableOpacity>
-          </View>
-        )}
-      />
-    </View>
+        </View>
+      ))}
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { flex: 1, backgroundColor: AppPalette.surface, borderRadius: 12, padding: 12, borderWidth: 1, borderColor: AppPalette.borderLight },
+  wrap: { flex: 1, backgroundColor: AppPalette.surface, borderRadius: 12, borderWidth: 1, borderColor: AppPalette.borderLight },
+  content: { padding: 12, paddingBottom: 24 },
   title: { fontSize: 18, fontWeight: '800', marginBottom: 6, color: AppPalette.text },
   subTitle: { marginTop: 16, fontSize: 16, fontWeight: '700', color: AppPalette.text },
   desc: { color: AppPalette.mutedText, marginBottom: 10 },

@@ -1,493 +1,333 @@
-import { broadcastService, type BroadcastPayload } from '@/services/broadcastService';
-import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
-import { useOrientation } from '@/hooks/useOrientation';
-import type { BlePeerSnapshot } from '@/services/blePeerTransport';
 import { AppPalette } from '@/constants/Colors';
+import { CloudSync } from '@/services/cloudSync';
+import { broadcastService, type BroadcastPayload, type LiveInputItem } from '@/services/broadcastService';
+import { ra9mRabee7Service } from '@/services/ra9mRabee7Service';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useFocusEffect } from 'expo-router';
+import {
+  Animated,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 
-type BlePeerTransport = typeof import('@/services/blePeerTransport')['blePeerTransport'];
+const DISPLAY_TIMEOUT_MS = 20_000;
+
+type AgendaNumber = { date: string; number: string; timestamp?: number };
+
+function hasLiveTicketContent(items: LiveInputItem[]): boolean {
+  return items.some(item =>
+    item.number.trim().length > 0 || (Number.isFinite(Number(item.price)) && Number(item.price) > 0),
+  );
+}
+
+function isDisplayPayload(payload: BroadcastPayload | null): payload is Exclude<BroadcastPayload, { type: 'randomNumber' }> {
+  if (!payload || payload.type === 'randomNumber') return false;
+  if (payload.type === 'liveInput') return hasLiveTicketContent(payload.items);
+  return true;
+}
+
+function formatPrice(price: number): string {
+  return (Number.isFinite(Number(price)) ? Number(price) : 0).toFixed(2);
+}
 
 export default function ReceiverScreen() {
-  const orientation = useOrientation();
-  const { width } = useWindowDimensions();
-  const [last, setLast] = useState<BroadcastPayload | null>(broadcastService.getLast());
-  const [ble, setBle] = useState<BlePeerSnapshot>({ mode: null, status: 'idle', peers: [] });
-  const blePeerTransportRef = useRef<BlePeerTransport | null>(null);
-  const blePeerTransportPromiseRef = useRef<Promise<BlePeerTransport> | null>(null);
-  const bleStatusUnsubscribeRef = useRef<(() => void) | null>(null);
-  const isLandscape = orientation === 'landscape';
-  const isWideLandscape = orientation === 'landscape' && width > 800;
+  const { width, height } = useWindowDimensions();
+  const isLandscape = width > height;
+  const isWide = width >= 700;
+  const [last, setLast] = useState<Exclude<BroadcastPayload, { type: 'randomNumber' }> | null>(null);
+  const [winningNumber, setWinningNumber] = useState<AgendaNumber | null>(null);
+  const pulse = useRef(new Animated.Value(0.94)).current;
 
-  const loadBlePeerTransport = async (): Promise<BlePeerTransport> => {
-    if (blePeerTransportRef.current) {
-      return blePeerTransportRef.current;
-    }
-
-    if (!blePeerTransportPromiseRef.current) {
-      blePeerTransportPromiseRef.current = import('@/services/blePeerTransport')
-        .then(({ blePeerTransport }) => {
-          blePeerTransportRef.current = blePeerTransport;
-          bleStatusUnsubscribeRef.current = blePeerTransport.subscribeStatus(setBle);
-          return blePeerTransport;
-        })
-        .catch(error => {
-          blePeerTransportPromiseRef.current = null;
-          throw error;
-        });
-    }
-
-    return blePeerTransportPromiseRef.current;
-  };
+  useFocusEffect(useCallback(() => {
+    // Reuse the latest live ticket when switching screens; ignore expired customer data.
+    const previous = broadcastService.getLast();
+    setLast(
+      isDisplayPayload(previous) && Date.now() - previous.at < DISPLAY_TIMEOUT_MS
+        ? previous
+        : null,
+    );
+    const unsubscribe = broadcastService.subscribe(payload => {
+      if (isDisplayPayload(payload)) setLast(payload);
+      else setLast(null);
+    });
+    return unsubscribe;
+  }, []));
 
   useEffect(() => {
-    const unsub = broadcastService.subscribe((p) => setLast(p));
-    return unsub;
+    if (!last) return;
+    const remaining = Math.max(0, DISPLAY_TIMEOUT_MS - (Date.now() - last.at));
+    const timeout = setTimeout(() => setLast(null), remaining);
+    return () => clearTimeout(timeout);
+  }, [last]);
+
+  useEffect(() => {
+    let active = true;
+    const refreshWinningNumber = async () => {
+      const latest = await ra9mRabee7Service.getMostRecentNumber();
+      if (active) setWinningNumber(latest);
+    };
+
+    void refreshWinningNumber();
+    const unsubscribe = CloudSync.subscribeToAgendaChanges(change => {
+      if (!change?.date) return;
+      if (change.eventType === 'DELETE') {
+        void refreshWinningNumber();
+      } else if (change.number) {
+        setWinningNumber({ date: `${change.date.slice(0, 10)}T00:00:00`, number: change.number, timestamp: Date.now() });
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
 
-  useEffect(() => () => bleStatusUnsubscribeRef.current?.(), []);
+  useEffect(() => {
+    const animation = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, { toValue: 1.04, duration: 850, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 0.94, duration: 850, useNativeDriver: true }),
+      ]),
+    );
+    animation.start();
+    return () => animation.stop();
+  }, [pulse, winningNumber?.number, last?.at]);
 
-  const reportError = (error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    setBle({ mode: null, status: 'error', error: message, peers: [] });
-    Alert.alert('BLE connection failed', message);
-  };
-
-  const startEmitter = async () => {
-    setBle({ mode: 'emitter', status: 'starting', peers: [] });
-    try {
-      await (await loadBlePeerTransport()).startEmitter();
-    } catch (error) {
-      reportError(error);
-    }
-  };
-
-  const scanForEmitters = async () => {
-    setBle({ mode: 'receiver', status: 'starting', peers: [] });
-    try {
-      await (await loadBlePeerTransport()).scanForEmitters();
-    } catch (error) {
-      reportError(error);
-    }
-  };
-
-  const connectToEmitter = async (peerId: string) => {
-    try {
-      await (await loadBlePeerTransport()).connectToEmitter(peerId);
-    } catch (error) {
-      reportError(error);
-    }
-  };
-
-  const disconnect = async () => {
-    try {
-      await blePeerTransportRef.current?.disconnect();
-    } catch (error) {
-      reportError(error);
-    }
-  };
-
-  const isBusy = ble.status === 'starting' || ble.status === 'scanning' || ble.status === 'connecting';
-  const emitterActive = ble.mode === 'emitter' && (ble.status === 'advertising' || ble.status === 'connected');
-  const receiverActive = ble.mode === 'receiver' && ble.status === 'connected';
-  const statusText = ble.status === 'advertising'
-    ? 'Ready — scan for this device from Device B.'
-    : ble.status === 'scanning'
-      ? 'Searching nearby for an emitter…'
-      : ble.status === 'connecting'
-        ? 'Connecting to the emitter…'
-        : ble.status === 'connected'
-          ? ble.mode === 'emitter' ? 'Receiver connected.' : 'Connected to emitter.'
-          : ble.status === 'error'
-            ? ble.error
-            : 'Not connected';
+  const contentMaxWidth = isWide ? 1180 : 680;
+  const numberFontSize = Math.min(240, Math.max(68, Math.min(width * 0.28, height * 0.38)));
+  const activeLiveInput = last?.type === 'liveInput' ? last : null;
+  const activeScanResult = last?.type === 'scanResult' ? last : null;
+  const items = activeLiveInput?.items ?? activeScanResult?.items ?? [];
+  const totalStake = activeScanResult?.totalStake ?? items.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+  const resultTitle = activeScanResult
+    ? activeScanResult.isWin === true
+      ? 'WINNER'
+      : activeScanResult.isWin === false
+        ? 'NOT A WINNER'
+        : activeScanResult.message || 'RESULT'
+    : null;
+  const shownWinningNumber = activeScanResult ? activeScanResult.winningNumber : winningNumber?.number;
 
   return (
-    <View style={[styles.container, isLandscape && styles.containerLandscape]}>
-      <View style={styles.content}>
-        <Text style={[styles.title, isLandscape && styles.titleLandscape]}>
-        📡 Two-device BLE link
-      </Text>
+    <View style={styles.screen}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.scrollContent,
+          { padding: width < 380 ? 12 : isLandscape ? 22 : 16, minHeight: Math.max(0, height - 8) },
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        <View
+          style={[
+            styles.panel,
+            { maxWidth: contentMaxWidth },
+            isLandscape && isWide ? styles.panelLandscape : null,
+          ]}
+        >
+          <View style={[styles.hero, isLandscape && isWide ? styles.heroLandscape : null]}>
+            {(activeLiveInput || activeScanResult) && (
+              <Text style={styles.sectionLabel}>
+                {activeLiveInput ? 'CURRENT TICKET' : 'TICKET RESULT'}
+              </Text>
+            )}
 
-      <Text style={[styles.transportInfo, isLandscape && styles.transportInfoLandscape]}>
-        Android only · No internet or computer required
-      </Text>
+            {activeLiveInput ? (
+              <Text style={[styles.heroWord, isLandscape && styles.heroWordLandscape]}>LIVE</Text>
+            ) : activeScanResult ? (
+              <Text
+                adjustsFontSizeToFit
+                numberOfLines={2}
+                style={[
+                  styles.heroWord,
+                  isLandscape && styles.heroWordLandscape,
+                  activeScanResult.isWin === true
+                    ? styles.winText
+                    : activeScanResult.isWin === false
+                      ? styles.lossText
+                      : styles.neutralText,
+                ]}
+              >
+                {resultTitle}
+              </Text>
+            ) : shownWinningNumber ? (
+              <Animated.Text
+                adjustsFontSizeToFit
+                numberOfLines={1}
+                style={[styles.winningNumber, { fontSize: numberFontSize, transform: [{ scale: pulse }] }]}
+              >
+                {shownWinningNumber}
+              </Animated.Text>
+            ) : (
+              <Text style={styles.waitingMark}>—</Text>
+            )}
 
-      <View style={styles.pairCard}>
-        <Text style={styles.pairTitle}>Choose this phone&apos;s role</Text>
-        <Text style={styles.pairStatus}>{statusText}</Text>
-        <View style={styles.pairActions}>
-          <TouchableOpacity
-            accessibilityRole="button"
-            style={[styles.pairButton, isBusy && styles.pairButtonDisabled]}
-            onPress={startEmitter}
-            disabled={isBusy || emitterActive}
-          >
-            <Text style={styles.pairButtonText}>
-              {ble.mode === 'emitter' && ble.status === 'advertising' ? 'Emitter ready' : 'Start emitter'}
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            accessibilityRole="button"
-            style={[styles.pairButton, styles.receiverButton, isBusy && styles.pairButtonDisabled]}
-            onPress={scanForEmitters}
-            disabled={isBusy || receiverActive}
-          >
-            <Text style={styles.pairButtonText}>
-              {ble.status === 'scanning' ? 'Scanning…' : 'Find emitter'}
-            </Text>
-          </TouchableOpacity>
-        </View>
-        {ble.peers.map(peer => (
-          <TouchableOpacity
-            key={peer.id}
-            accessibilityRole="button"
-            style={styles.peerButton}
-            onPress={() => connectToEmitter(peer.id)}
-            disabled={isBusy || ble.status === 'connected'}
-          >
-            <Text style={styles.peerName}>{peer.name || 'S Device'}</Text>
-            <Text style={styles.peerDetail}>Tap to connect · {peer.rssi} dBm</Text>
-          </TouchableOpacity>
-        ))}
-        {isBusy && <ActivityIndicator style={styles.pairSpinner} color={AppPalette.primary} />}
-        {ble.error && <Text style={styles.pairError}>{ble.error}</Text>}
-        {ble.status !== 'idle' && (
-          <TouchableOpacity style={styles.disconnectButton} onPress={disconnect}>
-            <Text style={styles.disconnectButtonText}>Stop / disconnect</Text>
-          </TouchableOpacity>
-        )}
-      </View>
+            {activeLiveInput ? (
+              <Text style={styles.subLabel}>Numbers and prices</Text>
+            ) : activeScanResult ? (
+              <>
+                {typeof activeScanResult.payout === 'number' && activeScanResult.isWin === true && (
+                  <Text style={styles.payout}>{formatPrice(activeScanResult.payout)} DH</Text>
+                )}
+                {typeof activeScanResult.payout === 'number' && activeScanResult.isWin === false && (
+                  <Text style={styles.payoutMuted}>0.00 DH</Text>
+                )}
+                {activeScanResult.message && activeScanResult.isWin == null && (
+                  <Text style={styles.resultMessage}>{activeScanResult.message}</Text>
+                )}
+              </>
+            ) : winningNumber ? (
+              <Text style={styles.subLabel}>
+                {new Date(winningNumber.date).toLocaleDateString()}
+              </Text>
+            ) : (
+              <Text style={styles.subLabel}>No winning number yet</Text>
+            )}
+          </View>
 
-      {!last ? (
-        <View style={[styles.emptyState, isLandscape && styles.emptyStateLandscape]}>
-          <Text style={[styles.empty, isLandscape && styles.emptyLandscape]}>
-            📭 No data received yet...
-          </Text>
-          <Text style={[styles.emptySubtext, isLandscape && styles.emptySubtextLandscape]}>
-            Start the emitter on one phone and find it from the other.
-          </Text>
-        </View>
-      ) : last.type === 'scanResult' ? (
-        <View style={[styles.card, isLandscape && styles.cardLandscape]}>
-          <Text style={[styles.label, isLandscape && styles.labelLandscape]}>
-            🎫 Scan Result
-          </Text>
-          <Text style={[
-            styles.value,
-            isLandscape && styles.valueLandscape,
-            last.isWin === true
-              ? styles.winValue
-              : last.isWin === false
-                ? styles.loseValue
-                : { color: AppPalette.primary }
-          ]}>
-            {last.message ||
-              (last.isWin === true
-                ? '🎉 WINNER!'
-                : last.isWin === false
-                  ? '❌ NOT WINNER'
-                  : 'Scan result')}
-          </Text>
-          {typeof last.payout === 'number' && (
-            <Text style={[styles.meta, isLandscape && styles.metaLandscape]}>
-              💰 Payout: {last.payout.toFixed(2)} DH
-            </Text>
-          )}
-          {last.ticketId && (
-            <Text style={[styles.meta, isLandscape && styles.metaLandscape]}>
-              🆔 Ticket: {last.ticketId}
-            </Text>
-          )}
-          <Text style={[styles.timestamp, isLandscape && styles.timestampLandscape]}>
-            ⏰ {new Date(last.at).toLocaleString()}
-          </Text>
-        </View>
-      ) : last.type === 'randomNumber' ? (
-        <View style={[styles.card, isLandscape && styles.cardLandscape]}>
-          <Text style={[styles.label, isLandscape && styles.labelLandscape]}>
-            🎲 Random Number
-          </Text>
-          <Text style={[styles.number, isLandscape && styles.numberLandscape]}>
-            {last.number}
-          </Text>
-          <Text style={[styles.timestamp, isLandscape && styles.timestampLandscape]}>
-            ⏰ {new Date(last.at).toLocaleString()}
-          </Text>
-        </View>
-      ) : last.type === 'liveInput' ? (
-        <View style={[styles.card, isLandscape && styles.cardLandscape]}>
-          <Text style={[styles.label, isLandscape && styles.labelLandscape]}>
-            📝 Live Ticket Input
-          </Text>
-          {last.items.length === 0 ? (
-            <Text style={[styles.empty, isLandscape && styles.emptyLandscape]}>
-              No entries yet...
-            </Text>
-          ) : (
-            <View style={[styles.liveInputContainer, isLandscape && styles.liveInputLandscape]}>
-              {last.items.map((item, idx) => (
-                <View key={idx} style={[styles.itemRow, isLandscape && styles.itemRowLandscape]}>
-                  <Text style={[styles.itemNumber, isLandscape && styles.itemNumberLandscape]}>
-                    #{item.number}
-                  </Text>
-                  <Text style={[styles.itemPrice, isLandscape && styles.itemPriceLandscape]}>
-                    {Number(item.price).toFixed(2)} DH
-                  </Text>
-                  {item.isComplete && (
-                    <Text style={[styles.completeBadge, isLandscape && styles.completeBadgeLandscape]}>
-                      ✓ Complete
-                    </Text>
-                  )}
+          {(activeLiveInput || activeScanResult) && (
+            <View style={[styles.details, isLandscape && isWide ? styles.detailsLandscape : null]}>
+              {activeScanResult && shownWinningNumber && (
+                <View style={styles.winningNumberRow}>
+                  <Text style={styles.detailLabel}>Winning number</Text>
+                  <Text style={styles.winningNumberSmall}>{shownWinningNumber}</Text>
                 </View>
-              ))}
-              <View style={[styles.totalBar, isLandscape && styles.totalBarLandscape]}>
-                <Text style={[styles.totalLabel, isLandscape && styles.totalLabelLandscape]}>
-                  💰 Total
-                </Text>
-                <Text style={[styles.totalValue, isLandscape && styles.totalValueLandscape]}>
-                  {last.items.reduce((s, it) => s + (Number(it.price) || 0), 0).toFixed(2)} DH
-                </Text>
+              )}
+
+              {items.length > 0 ? (
+                <View style={styles.itemList}>
+                  {items.map((item, index) => (
+                    <View key={`${item.number}-${index}`} style={styles.itemRow}>
+                      <Text style={styles.itemNumber}>{item.number || '—'}</Text>
+                      <Text style={styles.itemPrice}>
+                        {Number.isFinite(Number(item.price)) && Number(item.price) > 0
+                          ? `${formatPrice(item.price)} DH`
+                          : '—'}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : (
+                <Text style={styles.emptyItems}>No ticket entries</Text>
+              )}
+
+              <View style={styles.totalRow}>
+                <Text style={styles.totalLabel}>TOTAL STAKE</Text>
+                <Text style={styles.totalValue}>{formatPrice(totalStake)} DH</Text>
               </View>
+              {activeScanResult?.ticketId && (
+                <Text style={styles.ticketId}>Ticket {activeScanResult.ticketId}</Text>
+              )}
             </View>
           )}
-          <Text style={[styles.timestamp, isLandscape && styles.timestampLandscape]}>
-            ⏰ {new Date(last.at).toLocaleString()}
-          </Text>
         </View>
-      ) : null}
-
-        <View style={[styles.footer, isLandscape && styles.footerLandscape]}>
-          <Text style={[styles.note, isLandscape && styles.noteLandscape]}>
-            🔄 Real-time sync via broadcastService
-          </Text>
-        </View>
-      </View>
+      </ScrollView>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: AppPalette.background, padding: 16 },
-  content: { flex: 1, width: '100%', maxWidth: 1200, alignSelf: 'center' },
-  title: { fontSize: 20, fontWeight: 'bold', marginBottom: 12 },
-  transportInfo: { fontSize: 14, color: AppPalette.mutedText, marginBottom: 16, textAlign: 'center' },
-  pairCard: { backgroundColor: AppPalette.surface, borderRadius: 10, padding: 14, marginBottom: 16, borderWidth: 1, borderColor: AppPalette.borderLight },
-  pairTitle: { fontSize: 16, fontWeight: '700', color: AppPalette.text, marginBottom: 6 },
-  pairStatus: { color: AppPalette.mutedText, marginBottom: 10 },
-  pairActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  pairButton: { flex: 1, minWidth: 140, backgroundColor: AppPalette.primary, padding: 11, borderRadius: 7, alignItems: 'center' },
-  receiverButton: { backgroundColor: AppPalette.primaryDark },
-  pairButtonDisabled: { opacity: 0.6 },
-  pairButtonText: { color: AppPalette.surface, fontWeight: '700' },
-  pairSpinner: { marginTop: 10 },
-  peerButton: { marginTop: 10, padding: 10, backgroundColor: AppPalette.surface, borderRadius: 7, borderWidth: 1, borderColor: AppPalette.borderLight },
-  peerName: { fontWeight: '700', color: AppPalette.text },
-  peerDetail: { marginTop: 2, color: AppPalette.mutedText, fontSize: 12 },
-  pairError: { color: AppPalette.danger, marginTop: 8 },
-  disconnectButton: { alignSelf: 'flex-start', marginTop: 10, paddingVertical: 6, paddingHorizontal: 10, backgroundColor: AppPalette.borderLight, borderRadius: 6 },
-  disconnectButtonText: { color: AppPalette.text, fontWeight: '600' },
-  empty: { color: AppPalette.mutedText },
-  card: { backgroundColor: AppPalette.surface, padding: 16, borderRadius: 8, borderWidth: 1, borderColor: AppPalette.borderLight },
-  label: { fontSize: 16, fontWeight: 'bold', marginBottom: 6 },
-  value: { fontSize: 18, fontWeight: 'bold', color: AppPalette.success },
-  winValue: { color: AppPalette.success },
-  loseValue: { color: AppPalette.danger },
-  number: { fontSize: 36, fontWeight: 'bold', color: AppPalette.primary },
-  meta: { color: AppPalette.mutedText, marginTop: 4 },
-  timestamp: { color: AppPalette.mutedText, marginTop: 4, fontSize: 12 },
-  note: { marginTop: 16, color: AppPalette.mutedText, fontStyle: 'italic' },
-  row: { fontSize: 16, color: AppPalette.text },
-  totalBar: { marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: AppPalette.borderLight, flexDirection: 'row', justifyContent: 'space-between' },
-  totalLabel: { fontSize: 16, fontWeight: '700', color: AppPalette.text },
-  totalValue: { fontSize: 16, fontWeight: '700', color: AppPalette.text },
-  // Header styles
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 },
-  configButton: { backgroundColor: AppPalette.primary, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 6 },
-  configButtonText: { color: AppPalette.surface, fontWeight: 'bold', fontSize: 14 },
-  // Status bar
-  statusBar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, padding: 12, backgroundColor: AppPalette.surface, borderRadius: 8 },
-  statusText: { fontSize: 14, fontWeight: '600' },
-  statusIndicator: { fontSize: 14, fontWeight: 'bold' },
-  // Empty state
-  emptyState: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-  emptySubtext: { color: AppPalette.mutedText, marginTop: 8, textAlign: 'center' },
-  emptyHint: { color: AppPalette.mutedText, marginTop: 16, textAlign: 'center', fontSize: 12 },
-  // Live input styles
-  liveInputContainer: { marginTop: 8 },
-  itemRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 4 },
-  itemNumber: { fontSize: 16, fontWeight: '600' },
-  itemPrice: { fontSize: 16, fontWeight: '600', color: AppPalette.success },
-  completeBadge: { fontSize: 12, color: AppPalette.success, fontWeight: 'bold' },
-  // Landscape styles
-  containerLandscape: {
-    flex: 1,
-    backgroundColor: AppPalette.background,
-    padding: 24,
-    paddingHorizontal: 32,
+  screen: { flex: 1, backgroundColor: '#081626' },
+  scrollContent: { flexGrow: 1, width: '100%', alignItems: 'center', justifyContent: 'center' },
+  panel: {
+    width: '100%',
+    flexGrow: 1,
+    justifyContent: 'center',
+    gap: 14,
+    alignSelf: 'center',
   },
-  titleLandscape: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    marginBottom: 16,
-  },
-  transportInfoLandscape: {
-    fontSize: 16,
-    color: AppPalette.mutedText,
-    marginBottom: 20,
-    textAlign: 'center',
-  },
-  emptyLandscape: {
-    color: AppPalette.mutedText,
-    fontSize: 18,
-  },
-  cardLandscape: {
-    backgroundColor: AppPalette.surface,
-    padding: 24,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: AppPalette.borderLight,
-    marginBottom: 16,
-  },
-  labelLandscape: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 8,
-  },
-  valueLandscape: {
-    fontSize: 20,
-    fontWeight: 'bold',
-    color: AppPalette.success,
-  },
-  winValueLandscape: {
-    color: AppPalette.success,
-  },
-  loseValueLandscape: {
-    color: AppPalette.danger,
-  },
-  numberLandscape: {
-    fontSize: 42,
-    fontWeight: 'bold',
-    color: AppPalette.primary,
-    marginBottom: 8,
-  },
-  metaLandscape: {
-    color: AppPalette.mutedText,
-    marginTop: 6,
-    fontSize: 15,
-  },
-  timestampLandscape: {
-    color: AppPalette.mutedText,
-    marginTop: 6,
-    fontSize: 13,
-  },
-  noteLandscape: {
-    marginTop: 20,
-    color: AppPalette.mutedText,
-    fontStyle: 'italic',
-    fontSize: 15,
-  },
-  rowLandscape: {
-    fontSize: 18,
-    color: AppPalette.text,
-  },
-  totalBarLandscape: {
-    marginTop: 12,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: AppPalette.borderLight,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-  },
-  totalLabelLandscape: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: AppPalette.text,
-  },
-  totalValueLandscape: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: AppPalette.text,
-  },
-  // Header landscape
-  headerLandscape: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  configButtonLandscape: {
-    backgroundColor: AppPalette.primary,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 8,
-  },
-  configButtonTextLandscape: {
-    color: AppPalette.surface,
-    fontWeight: 'bold',
-    fontSize: 16,
-  },
-  // Status bar landscape
-  statusBarLandscape: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 20,
-    padding: 16,
-    backgroundColor: AppPalette.surface,
-    borderRadius: 10,
-  },
-  statusTextLandscape: {
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  statusIndicatorLandscape: {
-    fontSize: 16,
-    fontWeight: 'bold',
-  },
-  // Empty state landscape
-  emptyStateLandscape: {
-    flex: 1,
+  panelLandscape: { flexDirection: 'row', alignItems: 'stretch' },
+  hero: {
+    flexGrow: 1,
+    minHeight: 240,
     justifyContent: 'center',
     alignItems: 'center',
+    padding: 18,
+    borderRadius: 22,
+    backgroundColor: '#10263b',
+    borderWidth: 1,
+    borderColor: '#1c3a54',
   },
-  emptySubtextLandscape: {
-    color: AppPalette.mutedText,
-    marginTop: 12,
-    textAlign: 'center',
-    fontSize: 16,
-  },
-  emptyHintLandscape: {
-    color: AppPalette.mutedText,
-    marginTop: 20,
-    textAlign: 'center',
+  heroLandscape: { flex: 1.1, minHeight: 0 },
+  sectionLabel: {
+    color: '#a9c2d8',
     fontSize: 14,
+    fontWeight: '800',
+    letterSpacing: 2,
+    textAlign: 'center',
   },
-  // Live input landscape
-  liveInputLandscape: {
-    gap: 8,
-    marginBottom: 8,
+  winningNumber: {
+    color: '#ffffff',
+    fontWeight: '900',
+    letterSpacing: 4,
+    textAlign: 'center',
+    textShadowColor: '#39a8ff',
+    textShadowOffset: { width: 0, height: 0 },
+    textShadowRadius: 24,
+    marginVertical: 8,
   },
-  itemRowLandscape: {
+  heroWord: {
+    color: '#ffffff',
+    fontSize: 48,
+    fontWeight: '900',
+    textAlign: 'center',
+    marginVertical: 8,
+  },
+  heroWordLandscape: { fontSize: 42 },
+  winText: { color: '#66e0a3' },
+  lossText: { color: '#ff8b8b' },
+  neutralText: { color: '#ffffff' },
+  waitingMark: { color: '#ffffff', fontSize: 76, fontWeight: '300', marginVertical: 8 },
+  subLabel: { color: '#b7c9d8', fontSize: 16, textAlign: 'center', marginTop: 6 },
+  payout: { color: '#74e5ac', fontSize: 26, fontWeight: '800', textAlign: 'center', marginTop: 4 },
+  payoutMuted: { color: '#d5e0e9', fontSize: 24, fontWeight: '700', textAlign: 'center', marginTop: 4 },
+  resultMessage: { color: '#dbe8f2', fontSize: 19, fontWeight: '700', textAlign: 'center', marginTop: 6 },
+  details: {
+    flexGrow: 1,
+    padding: 18,
+    borderRadius: 22,
+    backgroundColor: AppPalette.surface,
+    borderWidth: 1,
+    borderColor: AppPalette.borderLight,
+    justifyContent: 'center',
+  },
+  detailsLandscape: { flex: 0.9 },
+  winningNumberRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 6,
+    justifyContent: 'space-between',
+    paddingBottom: 12,
+    marginBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: AppPalette.borderLight,
   },
-  itemNumberLandscape: {
-    fontSize: 18,
-    fontWeight: '600',
+  detailLabel: { color: AppPalette.mutedText, fontSize: 15, fontWeight: '600' },
+  winningNumberSmall: { color: AppPalette.primary, fontSize: 25, fontWeight: '900', letterSpacing: 2 },
+  itemList: { gap: 2 },
+  itemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: AppPalette.borderLight,
   },
-  itemPriceLandscape: {
-    fontSize: 18,
-    fontWeight: '600',
-    color: AppPalette.success,
+  itemNumber: { color: AppPalette.text, fontSize: 24, fontWeight: '800', letterSpacing: 1 },
+  itemPrice: { color: AppPalette.success, fontSize: 20, fontWeight: '700' },
+  emptyItems: { color: AppPalette.mutedText, fontSize: 16, textAlign: 'center', paddingVertical: 16 },
+  totalRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 14,
+    marginTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: AppPalette.borderLight,
   },
-  completeBadgeLandscape: {
-    fontSize: 14,
-    color: AppPalette.success,
-    fontWeight: 'bold',
-  },
-  // Footer styles
-  footer: { marginTop: 20, alignItems: 'center' },
-  footerLandscape: { marginTop: 24, alignItems: 'center' },
+  totalLabel: { color: AppPalette.mutedText, fontSize: 13, fontWeight: '800', letterSpacing: 1 },
+  totalValue: { color: AppPalette.text, fontSize: 22, fontWeight: '900' },
+  ticketId: { color: AppPalette.mutedText, fontSize: 12, marginTop: 10, textAlign: 'right' },
 });

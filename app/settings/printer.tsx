@@ -72,7 +72,13 @@ export default function PrinterSettingsScreen() {
   };
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.content}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+      showsVerticalScrollIndicator
+    >
       <View style={styles.statusContainer}>
         <Text style={styles.statusText}>
           Status: {connectedDevice ? `Connected (${connectedDevice.device_name})` : 'Not Connected'}
@@ -135,6 +141,7 @@ const styles = StyleSheet.create({
     maxWidth: 760,
     alignSelf: 'center',
     padding: 16,
+    paddingBottom: 24,
   },
   statusContainer: {
     backgroundColor: AppPalette.primaryLight,

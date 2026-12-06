@@ -134,16 +134,15 @@ export default function LockScreen() {
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.wrap}>
-      <Text style={styles.title}>{phase === 'code' ? 'Enter Access Code' : 'Admin Access'}</Text>
+      {phase !== 'code' && <Text style={styles.title}>Admin Access</Text>}
       {phase === 'code' ? (
-        <NumericAuthInput label="Code" length={3} onSubmit={submitCode} mask={false} />
+        <NumericAuthInput length={3} onSubmit={submitCode} mask={false} />
       ) : phase === 'setupAdminPin' ? (
         <NumericAuthInput label="Set 8-digit admin PIN" length={8} onSubmit={submitAdminPin} />
       ) : phase === 'confirmAdminPin' ? (
         <NumericAuthInput label="Confirm admin PIN" length={8} onSubmit={confirmAdminPin} />
       ) : (
         <>
-          <Text style={styles.subtitle}>Enter {code === '001' ? '8-digit admin PIN' : 'PIN'}</Text>
           <NumericAuthInput label="PIN" length={length} onSubmit={submitPin} />
         </>
       )}
@@ -158,9 +157,6 @@ export default function LockScreen() {
         </TouchableOpacity>
       )}
       {message && <Text style={styles.note}>{message}</Text>}
-      {session.locked && (
-        <Text style={styles.note}>Device locked. Contact admin for remote unlock.</Text>
-      )}
     </ScrollView>
   );
 }

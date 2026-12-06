@@ -100,7 +100,22 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
       });
     };
     refreshNumbers();
-    const unsubscribe = CloudSync.subscribeToAgendaChanges(refreshNumbers);
+    const unsubscribe = CloudSync.subscribeToAgendaChanges(change => {
+      if (!change?.date) return;
+      const match = change.date.match(/^(\d{4})-(\d{2})/);
+      if (!match || Number(match[1]) !== currentMonth.getFullYear() || Number(match[2]) !== currentMonth.getMonth() + 1) {
+        return;
+      }
+      const dateKey = change.date.slice(0, 10);
+      setNumbers(current => {
+        const updated = current.filter(number => number.date.slice(0, 10) !== dateKey);
+        if (change.eventType !== 'DELETE' && change.number) {
+          updated.push({ date: `${dateKey}T00:00:00`, number: change.number });
+          updated.sort((a, b) => a.date.localeCompare(b.date));
+        }
+        return updated;
+      });
+    });
 
     return () => {
       active = false;
