@@ -1,4 +1,4 @@
-# S (Emeter POS Lottery System)
+# AWRA (Emeter POS Lottery System)
 
 A React Native mobile point-of-sale (POS) application built with Expo SDK 58.1, designed for lottery ticket management, winning number distribution, thermal receipt printing, ticket image/PDF exports, and real-time cross-device broadcasting.
 

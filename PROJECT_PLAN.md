@@ -627,4 +627,4 @@ This project is a comprehensive lottery/ticketing POS system with real-time broa
 ---
 
 *Last Updated: [Current Date]*  
-*Version: 1.0.0*
+*Version: 1.0.1*

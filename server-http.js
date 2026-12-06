@@ -10,6 +10,9 @@ const cors = require('cors');
 const fs = require('fs').promises;
 const path = require('path');
 const config = require('./config');
+const { createRelayGuard, extractDeviceId } = require('./relay-security');
+
+const guard = createRelayGuard(config);
 
 const app = express();
 const PORT = config.HTTP_PORT;
@@ -48,22 +51,9 @@ function rateLimitMiddleware(req, res, next) {
   next();
 }
 
-// Apply rate limiting to all routes
+// Apply rate limiting and LAN + pairing-token auth to all routes
 app.use(rateLimitMiddleware);
-
-// Authentication middleware
-function authMiddleware(req, res, next) {
-  if (!config.AUTH_REQUIRED) return next();
-
-  const token = req.headers.authorization?.replace('Bearer ', '') ||
-                req.query.token;
-
-  if (!token || token !== config.API_KEY) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-
-  next();
-}
+app.use(guard.httpMiddleware);
 
 // Ensure data directory exists
 const DATA_DIR = path.join(__dirname, 'data');
@@ -108,13 +98,14 @@ loadBroadcasts().then(() => {
 });
 
 // Health check endpoint
-app.get('/health', authMiddleware, (req, res) => {
+app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     storedBroadcasts: broadcasts.length,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
     auth: config.AUTH_REQUIRED ? 'enabled' : 'disabled',
+    localNetworkOnly: config.LOCAL_NETWORK_ONLY !== false,
     rateLimit: `${config.RATE_LIMIT_MAX} requests per ${config.RATE_LIMIT_WINDOW}ms`
   });
 });
@@ -123,18 +114,29 @@ app.get('/health', authMiddleware, (req, res) => {
 app.get('/broadcasts', (req, res) => {
   const since = parseInt(req.query.since) || 0;
   const channel = req.query.channel || config.DEFAULT_CHANNEL;
+  const deviceId = extractDeviceId(req);
+  const slot = guard.acquireChannelSlot(channel, deviceId, { persistent: false });
+  if (!slot.ok) {
+    return res.status(slot.status).json({ error: slot.error });
+  }
 
   const filteredBroadcasts = broadcasts
-    .filter(b => b.at > since && (b.channel || config.DEFAULT_CHANNEL) === channel)
+    .filter(b => b.at > since && (b.channel || config.DEFAULT_CHANNEL) === slot.channel)
     .sort((a, b) => a.at - b.at); // Chronological order
 
   res.json(filteredBroadcasts);
 });
 
 // Send a broadcast message
-app.post('/broadcast', authMiddleware, async (req, res) => {
+app.post('/broadcast', async (req, res) => {
   try {
     const payload = req.body;
+    const channel = payload?.channel || req.query.channel || config.DEFAULT_CHANNEL;
+    const deviceId = extractDeviceId(req) || (typeof payload?.deviceId === 'string' ? payload.deviceId.trim() : '');
+    const slot = guard.acquireChannelSlot(channel, deviceId, { persistent: false });
+    if (!slot.ok) {
+      return res.status(slot.status).json({ error: slot.error });
+    }
 
     if (!payload || !payload.type) {
       return res.status(400).json({
@@ -155,6 +157,8 @@ app.post('/broadcast', authMiddleware, async (req, res) => {
     const broadcast = {
       id: ++broadcastId,
       ...payload,
+      channel: slot.channel,
+      deviceId: slot.deviceId,
       receivedAt: Date.now(),
       ip: req.ip || req.connection.remoteAddress
     };

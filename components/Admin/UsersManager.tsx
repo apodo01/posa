@@ -15,6 +15,11 @@ export default function UsersManager() {
  
 
   const reload = async () => {
+    try {
+      await authStore.syncUsersOnDemand();
+    } catch {
+      // Offline or unconfigured server: fall back to locally cached users.
+    }
     const u = await authStore.listUsers();
     setUsers(u);
   };

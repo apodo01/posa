@@ -65,17 +65,74 @@ class NoopTransport implements BroadcastTransport {
 // Socket.IO Transport Implementation
 import { io, Socket } from 'socket.io-client';
 
+function parseIpv4Octets(host: string): number[] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = parts.map(part => (/^\d{1,3}$/.test(part) ? Number(part) : NaN));
+  if (octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+/**
+ * Verifies that a relay URL uses an allowed protocol and targets only the local network.
+ */
+export function isLocalNetworkUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) {
+      return false;
+    }
+
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host) return false;
+    if (host === 'localhost' || host === '::1' || host.endsWith('.local')) {
+      return true;
+    }
+
+    if (host.includes(':')) {
+      return /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host);
+    }
+
+    const octets = parseIpv4Octets(host);
+    if (!octets) return false;
+    const [a, b] = octets;
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function assertLocalRelayConfig(url: string, token?: string): string {
+  if (!isLocalNetworkUrl(url)) {
+    throw new Error('Only local network URLs (e.g., 192.168.x.x, 10.x.x.x, localhost) are allowed');
+  }
+  const cleanToken = token?.trim() ?? '';
+  if (!cleanToken) {
+    throw new Error('Pairing key is required for local network relay connections');
+  }
+  return cleanToken;
+}
+
 class SocketIOTransport implements BroadcastTransport {
   private socket: Socket | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private listeners: Array<(payload: BroadcastPayload) => void> = [];
   private messageQueue: BroadcastPayload[] = [];
   private deviceId: string;
   private channel: string;
   private serverUrl: string;
+  private token: string;
 
-  constructor(url: string, deviceId?: string, channel?: string) {
-    this.deviceId = deviceId || `device-${Date.now()}`;
-    this.channel = channel || 'default'; // TODO: use config.DEFAULT_CHANNEL when config is available
+  constructor(url: string, deviceId?: string, channel?: string, token?: string) {
+    this.token = assertLocalRelayConfig(url, token);
+    this.deviceId = deviceId || `device-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    this.channel = channel || 'default';
     this.serverUrl = url;
 
     console.log(`[Socket.IO] Connecting to: ${this.serverUrl}`);
@@ -85,6 +142,9 @@ class SocketIOTransport implements BroadcastTransport {
   private connect() {
     try {
       this.socket = io(this.serverUrl, {
+        auth: {
+          token: this.token,
+        },
         query: {
           deviceId: this.deviceId,
           channel: this.channel
@@ -118,7 +178,10 @@ class SocketIOTransport implements BroadcastTransport {
       });
 
       // Send heartbeat every 30 seconds
-      setInterval(() => {
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+      }
+      this.heartbeatTimer = setInterval(() => {
         if (this.socket && this.socket.connected) {
           this.socket.emit('heartbeat');
         }
@@ -163,6 +226,10 @@ class SocketIOTransport implements BroadcastTransport {
   }
 
   disconnect() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
@@ -182,16 +249,19 @@ class WebSocketTransport implements BroadcastTransport {
   private channel: string;
   private serverUrl: string;
 
-  constructor(url: string, deviceId?: string, channel?: string) {
-    this.deviceId = deviceId || `device-${Date.now()}`;
-    this.channel = channel || 'default'; // TODO: use config.DEFAULT_CHANNEL when config is available
+  constructor(url: string, deviceId?: string, channel?: string, token?: string) {
+    const cleanToken = assertLocalRelayConfig(url, token);
+    this.deviceId = deviceId || `device-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    this.channel = channel || 'default';
 
-    // Append query parameters for handshake (without deviceId)
+    // Append query parameters for handshake
     const wsUrl = new URL(url);
     wsUrl.searchParams.set('channel', this.channel);
+    wsUrl.searchParams.set('deviceId', this.deviceId);
+    wsUrl.searchParams.set('token', cleanToken);
     this.serverUrl = wsUrl.toString();
 
-    console.log(`[WebSocket] Connecting to: ${this.serverUrl}`);
+    console.log(`[WebSocket] Connecting to local relay`);
     this.connect();
   }
 
@@ -303,13 +373,19 @@ class WebSocketTransport implements BroadcastTransport {
 // HTTP Transport Implementation
 class HTTPTransport implements BroadcastTransport {
   private baseUrl: string;
+  private channel: string;
+  private token: string;
+  private deviceId: string;
   private pollingInterval: ReturnType<typeof setTimeout> | null = null;
   private listeners: Array<(payload: BroadcastPayload) => void> = [];
   private lastTimestamp = 0;
   private isPolling = false;
 
-  constructor(baseUrl: string) {
+  constructor(baseUrl: string, channel?: string, token?: string, deviceId?: string) {
+    this.token = assertLocalRelayConfig(baseUrl, token);
     this.baseUrl = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
+    this.channel = channel || 'default';
+    this.deviceId = deviceId || `device-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.startPolling();
   }
 
@@ -323,7 +399,13 @@ class HTTPTransport implements BroadcastTransport {
         await this.sendPendingMessages();
 
         // Poll for new messages
-        const response = await fetch(`${this.baseUrl}/broadcasts?since=${this.lastTimestamp}`);
+        const query = `since=${this.lastTimestamp}&channel=${encodeURIComponent(this.channel)}`;
+        const response = await fetch(`${this.baseUrl}/broadcasts?${query}`, {
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            'x-device-id': this.deviceId,
+          },
+        });
         if (response.ok) {
           const payloads: BroadcastPayload[] = await response.json();
 
@@ -365,8 +447,14 @@ class HTTPTransport implements BroadcastTransport {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.token}`,
+          'x-device-id': this.deviceId,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          channel: this.channel,
+          deviceId: this.deviceId,
+        }),
       });
 
       if (!response.ok) {

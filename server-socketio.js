@@ -11,6 +11,9 @@ const cors = require('cors');
 const http = require('http');
 const { spawn } = require('child_process');
 const config = require('./config');
+const { createRelayGuard, extractDeviceId } = require('./relay-security');
+
+const guard = createRelayGuard(config);
 
 const app = express();
 const server = http.createServer(app);
@@ -46,22 +49,9 @@ function rateLimitMiddleware(req, res, next) {
   next();
 }
 
-// Apply rate limiting to all routes
+// Apply rate limiting and LAN + pairing-token auth to all HTTP routes
 app.use(rateLimitMiddleware);
-
-// Authentication middleware
-function authMiddleware(req, res, next) {
-  if (!config.AUTH_REQUIRED) return next();
-
-  const token = req.headers.authorization?.replace('Bearer ', '') ||
-                req.query.token;
-
-  if (!token || token !== config.API_KEY) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-
-  next();
-}
+app.use(guard.httpMiddleware);
 
 // Mutable dynamic config initialized from static config
 let dynamicConfig = { ...config };
@@ -73,28 +63,47 @@ const channels = new Map(); // channel -> Set of client IDs
 // Socket.IO server
 const io = new Server(server, {
   cors: {
-    origin: "*",
+    origin: config.CORS_ORIGINS,
     methods: ["GET", "POST"]
   }
+});
+
+io.use((socket, next) => {
+  const auth = guard.authorizeRequest(socket.request, socket.handshake.auth);
+  if (!auth.ok) {
+    return next(new Error(auth.error));
+  }
+
+  const channel = socket.handshake.query.channel || dynamicConfig.DEFAULT_CHANNEL;
+  const deviceId = extractDeviceId(socket.request, socket.handshake.query);
+  const slotCheck = guard.canAcquireChannelSlot(channel, deviceId);
+  if (!slotCheck.ok) {
+    return next(new Error(slotCheck.error));
+  }
+
+  socket.data.pairingChannel = slotCheck.channel;
+  socket.data.pairingDeviceId = slotCheck.deviceId;
+  next();
 });
 
 console.log(`🚀 Socket.IO Broadcast Server starting on port ${PORT}`);
 
 // HTTP endpoint for health check and configuration
-app.get('/health', authMiddleware, (req, res) => {
+app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     connectedClients: clients.size,
     channels: Array.from(channels.keys()),
     timestamp: new Date().toISOString(),
     auth: config.AUTH_REQUIRED ? 'enabled' : 'disabled',
+    localNetworkOnly: config.LOCAL_NETWORK_ONLY !== false,
     rateLimit: `${config.RATE_LIMIT_MAX} requests per ${config.RATE_LIMIT_WINDOW}ms`
   });
 });
 
-// Get current dynamic config
+// Get current dynamic config (without secrets)
 app.get('/config', (req, res) => {
-  res.json(dynamicConfig);
+  res.json(guard.sanitizeConfig(dynamicConfig));
 });
 
 // Update dynamic config (only certain fields)
@@ -111,7 +120,7 @@ app.post('/config', (req, res) => {
     }
   }
 
-  res.json({ message: 'Config updated successfully', config: dynamicConfig });
+  res.json({ message: 'Config updated successfully', config: guard.sanitizeConfig(dynamicConfig) });
 });
 
 // Server control endpoints (localhost only for security)
@@ -162,9 +171,13 @@ app.post('/control/restart', (req, res) => {
 });
 
 io.on('connection', (socket) => {
-  // Parse query parameters for device identification
-  const deviceId = socket.handshake.query.deviceId || `device-${Date.now()}`;
-  const channel = socket.handshake.query.channel || dynamicConfig.DEFAULT_CHANNEL;
+  const slot = guard.acquireChannelSlot(socket.data.pairingChannel, socket.data.pairingDeviceId);
+  if (!slot.ok) {
+    socket.emit('error', { message: slot.error, timestamp: Date.now() });
+    socket.disconnect(true);
+    return;
+  }
+  const { deviceId, channel } = slot;
 
   console.log(`📱 Device connected: ${deviceId} on channel: ${channel}`);
 
@@ -226,6 +239,7 @@ io.on('connection', (socket) => {
       console.log(`📱 Device disconnected: ${clientInfo.deviceId}`);
 
       // Remove from channel
+      guard.releaseChannelSlot(clientInfo.channel, clientInfo.deviceId);
       if (channels.has(clientInfo.channel)) {
         channels.get(clientInfo.channel).delete(clientInfo.deviceId);
 

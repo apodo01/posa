@@ -9,6 +9,9 @@ const WebSocket = require('ws');
 const express = require('express');
 const cors = require('cors');
 const config = require('./config');
+const { createRelayGuard, extractDeviceId } = require('./relay-security');
+
+const guard = createRelayGuard(config);
 
 const app = express();
 const PORT = config.WS_PORT;
@@ -43,49 +46,62 @@ function rateLimitMiddleware(req, res, next) {
   next();
 }
 
-// Apply rate limiting to all routes
+// Apply rate limiting and LAN + pairing-token auth to all HTTP routes
 app.use(rateLimitMiddleware);
-
-// Authentication middleware
-function authMiddleware(req, res, next) {
-  if (!config.AUTH_REQUIRED) return next();
-
-  const token = req.headers.authorization?.replace('Bearer ', '') ||
-                req.query.token;
-
-  if (!token || token !== config.API_KEY) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
-
-  next();
-}
+app.use(guard.httpMiddleware);
 
 // Store connected clients and their information
 const clients = new Map();
 const channels = new Map(); // channel -> Set of client IDs
 
 // HTTP endpoint for health check and configuration
-app.get('/health', authMiddleware, (req, res) => {
+app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     connectedClients: clients.size,
     channels: Array.from(channels.keys()),
     timestamp: new Date().toISOString(),
     auth: config.AUTH_REQUIRED ? 'enabled' : 'disabled',
+    localNetworkOnly: config.LOCAL_NETWORK_ONLY !== false,
     rateLimit: `${config.RATE_LIMIT_MAX} requests per ${config.RATE_LIMIT_WINDOW}ms`
   });
 });
 
 // WebSocket server
-const wss = new WebSocket.Server({ port: PORT });
+const wss = new WebSocket.Server({
+  port: PORT,
+  verifyClient: (info, callback) => {
+    const auth = guard.authorizeRequest(info.req);
+    if (!auth.ok) {
+      callback(false, auth.status, auth.error);
+      return;
+    }
+
+    const parsed = new URL(info.req.url, `http://${info.req.headers.host || 'localhost'}`);
+    const channel = parsed.searchParams.get('channel') || config.DEFAULT_CHANNEL;
+    const deviceId = extractDeviceId(info.req);
+    const slotCheck = guard.canAcquireChannelSlot(channel, deviceId);
+    if (!slotCheck.ok) {
+      callback(false, slotCheck.status, slotCheck.error);
+      return;
+    }
+
+    callback(true);
+  }
+});
 
 console.log(`🚀 WebSocket Broadcast Server starting on port ${PORT}`);
 
 wss.on('connection', (ws, request) => {
-  // Parse query parameters for device identification (deviceId optional)
-  const url = new URL(request.url, `http://${request.headers.host}`);
-  const deviceId = url.searchParams.get('deviceId') || `device-${Date.now()}`;
-  const channel = url.searchParams.get('channel') || config.DEFAULT_CHANNEL;
+  const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+  const rawChannel = url.searchParams.get('channel') || config.DEFAULT_CHANNEL;
+  const rawDeviceId = extractDeviceId(request);
+  const slot = guard.acquireChannelSlot(rawChannel, rawDeviceId);
+  if (!slot.ok) {
+    ws.close(1008, slot.error);
+    return;
+  }
+  const { channel, deviceId } = slot;
 
   console.log(`📱 Device connected: ${deviceId} on channel: ${channel}`);
 
@@ -141,6 +157,7 @@ wss.on('connection', (ws, request) => {
       console.log(`📱 Device disconnected: ${clientInfo.deviceId}`);
 
       // Remove from channel
+      guard.releaseChannelSlot(clientInfo.channel, clientInfo.deviceId);
       if (channels.has(clientInfo.channel)) {
         channels.get(clientInfo.channel).delete(clientInfo.deviceId);
 

@@ -1,10 +1,13 @@
 import { SupabaseSync } from '../services/supabaseSync_new';
+import { Ticket } from '../models/Ticket';
 
-const mockSupabaseFrom = jest.fn();
+const mockInvoke = jest.fn();
 
 jest.mock('../utils/supabase', () => ({
   supabase: {
-    from: (...args: unknown[]) => mockSupabaseFrom(...args),
+    functions: {
+      invoke: (...args: unknown[]) => mockInvoke(...args),
+    },
   },
 }));
 
@@ -13,36 +16,84 @@ jest.mock('@react-native-community/netinfo', () => ({
   default: { fetch: jest.fn() },
 }));
 
-jest.mock('expo-crypto', () => ({}));
 jest.mock('expo-secure-store', () => ({}));
 
-describe('ticket cloud ownership filters', () => {
-  it('requires both owner fields to match the regular user', async () => {
-    const filterCalls: [string, string][] = [];
-    let query: {
-      select: jest.Mock;
-      order: jest.Mock;
-      range: jest.Mock;
-      eq: jest.Mock;
-      then: (resolve: (value: { data: never[]; error: null }) => unknown) => Promise<unknown>;
-    };
+describe('ticket cloud ownership & cross-user sync isolation', () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+  });
 
-    query = {
-      select: jest.fn(() => query),
-      order: jest.fn(() => query),
-      range: jest.fn(() => query),
-      eq: jest.fn((column: string, value: string) => {
-        filterCalls.push([column, value]);
-        return query;
+  it('routes getTicketsFromCloud through sync-tickets with PIN credentials', async () => {
+    mockInvoke.mockResolvedValue({ data: { tickets: [] }, error: null });
+
+    await SupabaseSync.getTicketsFromCloud('002', '1234', { date: '2026-12-03' });
+
+    expect(mockInvoke).toHaveBeenCalledWith('sync-tickets', {
+      body: {
+        action: 'get-tickets',
+        code: '002',
+        pin: '1234',
+        filters: {
+          ticketCode: undefined,
+          ticketId: undefined,
+          date: '2026-12-03',
+          limit: 1000,
+          offset: 0,
+        },
+      },
+    });
+  });
+
+  it('rejects ticket fetches and writes without an active PIN', async () => {
+    await expect(SupabaseSync.getTicketsFromCloud('002')).rejects.toThrow(
+      'Active PIN is required to fetch tickets',
+    );
+    await expect(
+      SupabaseSync.syncTicketOperation({
+        operation: 'delete',
+        code: '002',
+        ticketId: 't-1',
       }),
-      then: resolve => Promise.resolve({ data: [], error: null }).then(resolve),
+    ).rejects.toThrow('Active PIN is required to sync tickets');
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it('prevents a regular user from creating or updating a ticket for another user', async () => {
+    const sampleTicket: Ticket = {
+      ticketId: 't-100',
+      date: '2026-12-03',
+      time: '12:00:00',
+      userName: 'Alice',
+      code: '003',
+      numbers: ['12'],
+      prices: ['10'],
+      total: '10',
+      timestamp: 1700000000000,
     };
-    mockSupabaseFrom.mockReturnValue(query);
 
-    await SupabaseSync.getTicketsFromCloud('002', undefined, { date: '2026-12-03' });
+    await expect(
+      SupabaseSync.syncTicketOperation({
+        operation: 'create',
+        code: '002',
+        pin: '1234',
+        ownerCode: '003',
+        ticket: sampleTicket,
+      }),
+    ).rejects.toThrow('Not authorized for this ticket owner');
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
 
-    expect(filterCalls).toContainEqual(['user_code', '002']);
-    expect(filterCalls).toContainEqual(['code', '002']);
-    expect(filterCalls).toContainEqual(['date', '2026-12-03']);
+  it('prevents non-admin users from calling user or agenda admin sync operations', async () => {
+    await expect(
+      SupabaseSync.addOrUpdateLocalUser('003', 'salt', 'hash', 'Bob', '123', {
+        code: '002',
+        pin: '1234',
+      }),
+    ).rejects.toThrow('Only the authenticated admin can sync users');
+
+    await expect(
+      SupabaseSync.saveAgendaNumbers({ code: '002', pin: '1234' }, [{ date: '2026-12-03', number: '123' }]),
+    ).rejects.toThrow('Only the authenticated admin can save agenda numbers');
+    expect(mockInvoke).not.toHaveBeenCalled();
   });
 });

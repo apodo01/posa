@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
-import { broadcastService, SocketIOTransport, HTTPTransport, WebSocketTransport, NoopTransport } from '@/services/broadcastService';
+import { broadcastService, isLocalNetworkUrl, SocketIOTransport, HTTPTransport, NoopTransport } from '@/services/broadcastService';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 import { Alert, Button, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import config from '@/config';
 import { AppPalette } from '@/constants/Colors';
+import { authStore } from '@/services/auth/store';
 
 // Message types for two-device communication
 type MessageType = 'random-number' | 'ticket-status' | 'winning-number' | 'device-info' | 'heartbeat' | 'live-input' | 'scan-result';
@@ -21,9 +23,19 @@ export default function WebsoketScreen() {
   // Device configuration
   const [deviceMode, setDeviceMode] = useState<DeviceMode>('emitter');
 
-  // Connection settings - simplified
+  // Connection settings - opt-in local network only
   const [serverUrl, setServerUrl] = useState(config.SOCKETIO_SERVER_URL);
   const [channel, setChannel] = useState(config.DEFAULT_CHANNEL);
+  const [pairingToken, setPairingToken] = useState('');
+  const deviceIdRef = useRef<string>('');
+
+  const getRelayDeviceId = useCallback(() => {
+    if (!deviceIdRef.current) {
+      deviceIdRef.current =
+        authStore.getSession().deviceId || `device-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    return deviceIdRef.current;
+  }, []);
 
   // Message data
   const [randomNumber, setRandomNumber] = useState<string>('');
@@ -71,12 +83,14 @@ export default function WebsoketScreen() {
   useEffect(() => {
     (async () => {
       try {
-        const [savedUrl, savedChannel] = await Promise.all([
+        const [savedUrl, savedChannel, savedToken] = await Promise.all([
           AsyncStorage.getItem('pairing:url'),
           AsyncStorage.getItem('pairing:channel'),
+          SecureStore.getItemAsync('pairing:token'),
         ]);
         if (savedUrl) setServerUrl(savedUrl);
         if (savedChannel) setChannel(savedChannel);
+        if (savedToken) setPairingToken(savedToken);
       } catch {}
     })();
   }, []);
@@ -86,12 +100,15 @@ export default function WebsoketScreen() {
       await Promise.all([
         AsyncStorage.setItem('pairing:url', serverUrl),
         AsyncStorage.setItem('pairing:channel', channel),
+        pairingToken.trim()
+          ? SecureStore.setItemAsync('pairing:token', pairingToken.trim())
+          : SecureStore.deleteItemAsync('pairing:token'),
       ]);
     } catch {}
   };
 
-  // Server URL validation
-  const validateServerUrl = (url: string): { isValid: boolean; error?: string } => {
+  // Server URL validation (local network only + pairing key required)
+  const validateServerUrl = useCallback((url: string): { isValid: boolean; error?: string } => {
     if (!url.trim()) {
       return { isValid: false, error: 'Server URL is required' };
     }
@@ -114,17 +131,26 @@ export default function WebsoketScreen() {
         return { isValid: false, error: 'Port must be between 1-65535' };
       }
 
+      if (!isLocalNetworkUrl(url)) {
+        return { isValid: false, error: 'Only local network addresses (e.g., 192.168.x.x, 10.x.x.x, localhost) are allowed' };
+      }
+
+      if (!pairingToken.trim()) {
+        return { isValid: false, error: 'Pairing key is required so only Device A and Device B share this connection' };
+      }
+
       return { isValid: true };
     } catch {
       return { isValid: false, error: 'Invalid URL format' };
     }
-  };
+  }, [pairingToken]);
 
   // Test server connectivity
   const testServerConnection = async (url: string): Promise<{ success: boolean; error?: string }> => {
     try {
       const urlObj = new URL(url);
-      const healthUrl = `${urlObj.protocol}//${urlObj.host}/health`;
+      const httpProtocol = urlObj.protocol === 'wss:' ? 'https:' : urlObj.protocol === 'ws:' ? 'http:' : urlObj.protocol;
+      const healthUrl = `${httpProtocol}//${urlObj.host}/health`;
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 second timeout
@@ -134,6 +160,7 @@ export default function WebsoketScreen() {
         signal: controller.signal,
         headers: {
           'Accept': 'application/json',
+          'Authorization': `Bearer ${pairingToken.trim()}`,
         },
       });
 
@@ -156,12 +183,22 @@ export default function WebsoketScreen() {
   const connectSocket = useCallback(() => {
     if (socket?.connected) return;
 
+    const validation = validateServerUrl(serverUrl);
+    if (!validation.isValid) {
+      Alert.alert('Cannot Connect', validation.error);
+      return;
+    }
+
     setConnectionStatus('connecting');
 
     try {
       const newSocket = io(serverUrl, {
+        auth: {
+          token: pairingToken.trim(),
+        },
         query: {
-          channel: channel
+          channel: channel,
+          deviceId: getRelayDeviceId(),
         },
         transports: ['websocket']
       });
@@ -214,7 +251,7 @@ export default function WebsoketScreen() {
       console.error('Socket.IO connection failed:', error);
       setConnectionStatus('error');
     }
-  }, [serverUrl, channel, socket]);
+  }, [serverUrl, channel, pairingToken, socket, validateServerUrl, getRelayDeviceId]);
 
   const disconnectSocket = useCallback(() => {
     if (socket) {
@@ -244,9 +281,21 @@ export default function WebsoketScreen() {
   // HTTP polling for receiver mode
   useEffect(() => {
     if (deviceMode === 'receiver' && transportType === 'http') {
+      if (!isLocalNetworkUrl(serverUrl) || !pairingToken.trim()) {
+        return;
+      }
       const poll = async () => {
         try {
-          const response = await fetch(`${serverUrl.replace('ws://', 'http://').replace('wss://', 'https://')}/broadcasts?since=${lastTimestamp}`);
+          const baseHttpUrl = serverUrl.replace('ws://', 'http://').replace('wss://', 'https://');
+          const response = await fetch(
+            `${baseHttpUrl}/broadcasts?since=${lastTimestamp}&channel=${encodeURIComponent(channel)}`,
+            {
+              headers: {
+                Authorization: `Bearer ${pairingToken.trim()}`,
+                'x-device-id': getRelayDeviceId(),
+              },
+            },
+          );
           if (response.ok) {
             const broadcasts: any[] = await response.json();
             console.log('HTTP Polling: Received broadcasts:', broadcasts.length);
@@ -379,12 +428,17 @@ export default function WebsoketScreen() {
             if (!isReachable) return;
 
             try {
-              const socketTransport = new SocketIOTransport(serverUrl, undefined, channel);
+              const socketTransport = new SocketIOTransport(
+                serverUrl,
+                getRelayDeviceId(),
+                channel,
+                pairingToken.trim(),
+              );
               broadcastService.setTransport(socketTransport);
               setTransportType('socketio');
               Alert.alert('Socket.IO Configured', `Connected to: ${serverUrl}`);
             } catch (error) {
-              Alert.alert('Socket.IO Error', 'Failed to connect to Socket.IO server');
+              Alert.alert('Socket.IO Error', error instanceof Error ? error.message : 'Failed to connect to Socket.IO server');
             }
           }
         },
@@ -395,12 +449,17 @@ export default function WebsoketScreen() {
             if (!isReachable) return;
 
             try {
-              const httpTransport = new HTTPTransport(serverUrl.replace('ws://', 'http://').replace('wss://', 'https://'));
+              const httpTransport = new HTTPTransport(
+                serverUrl.replace('ws://', 'http://').replace('wss://', 'https://'),
+                channel,
+                pairingToken.trim(),
+                getRelayDeviceId(),
+              );
               broadcastService.setTransport(httpTransport);
               setTransportType('http');
               Alert.alert('HTTP Configured', `Using HTTP server: ${serverUrl}`);
             } catch (error) {
-              Alert.alert('HTTP Error', 'Failed to configure HTTP transport');
+              Alert.alert('HTTP Error', error instanceof Error ? error.message : 'Failed to configure HTTP transport');
             }
           }
         },
@@ -481,6 +540,18 @@ export default function WebsoketScreen() {
             value={channel}
             onChangeText={setChannel}
             placeholder="default"
+          />
+        </View>
+        <View style={styles.urlRow}>
+          <Text style={styles.label}>Pairing Key:</Text>
+          <TextInput
+            style={[styles.input, styles.urlInput]}
+            value={pairingToken}
+            onChangeText={setPairingToken}
+            placeholder="Shared secret key"
+            secureTextEntry
+            autoCapitalize="none"
+            autoCorrect={false}
           />
         </View>
         <TouchableOpacity style={styles.button} onPress={testServerConnectivity}>

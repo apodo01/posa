@@ -1,7 +1,7 @@
 {
-  "name": "s",
+  "name": "awra",
   "main": "expo-router/entry",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "scripts": {
     "start": "NODE_OPTIONS=\"--no-experimental-require-module\" expo start --dev-client",
     "android": "NODE_OPTIONS=\"--no-experimental-require-module\" expo run:android",

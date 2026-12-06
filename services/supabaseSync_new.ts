@@ -1,7 +1,6 @@
 import { Ticket } from "@/models/Ticket";
 import { supabase } from "@/utils/supabase";
 import NetInfo from "@react-native-community/netinfo";
-import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 
 function getErrorMessage(error: unknown): string {
@@ -21,8 +20,6 @@ export type SyncCredentials = { code: string; pin?: string };
 
 type CloudUserRow = {
   code: string;
-  pin_salt: string;
-  pin_hash: string;
   user_name: string | null;
   phone: string | null;
   is_active: boolean;
@@ -77,17 +74,28 @@ function normalizeTicketDate(value: string): string {
   ].join('-');
 }
 
-function constantTimeEqual(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let difference = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+async function invokeSyncFunction<T>(body: Record<string, unknown>): Promise<T> {
+  const { data, error } = await supabase.functions.invoke('sync-tickets', { body });
+  if (error) {
+    const context = (error as { context?: { json?: () => Promise<unknown>; text?: () => Promise<string> } }).context;
+    if (context && typeof context.json === 'function') {
+      try {
+        const parsed = await context.json();
+        if (parsed && typeof parsed === 'object' && 'error' in parsed && (parsed as { error?: unknown }).error) {
+          throw new Error(String((parsed as { error: unknown }).error));
+        }
+      } catch (parseErr) {
+        if (parseErr instanceof Error && parseErr.message && parseErr.message !== 'Unexpected end of JSON input') {
+          throw parseErr;
+        }
+      }
+    }
+    throw new Error(getErrorMessage(error));
   }
-  return difference === 0;
-}
-
-async function hashPin(pin: string, salt: string): Promise<string> {
-  return Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, `${salt}:${pin}`);
+  if (data && typeof data === 'object' && 'error' in data && data.error) {
+    throw new Error(String((data as { error: unknown }).error));
+  }
+  return data as T;
 }
 
 class SupabaseSyncService {
@@ -98,8 +106,7 @@ class SupabaseSyncService {
 
   // Initialize sync service and sync users immediately (best-effort)
   async initialize(credentials: SyncCredentials) {
-    if (this.isInitialized) return;
-    console.log("[SupabaseSync] Initializing direct Supabase sync service...");
+    console.log("[SupabaseSync] Initializing Edge Function sync service...");
 
     const initialSyncCompleted = await this.checkInitialSyncCompleted();
 
@@ -159,7 +166,7 @@ class SupabaseSyncService {
   }
 
   private async attemptSupabaseConnection(): Promise<void> {
-    const { error } = await supabase.from('tickets').select('ticket_id').limit(1);
+    const { error } = await supabase.from('agenda_settings').select('id').limit(1);
     if (error) {
       console.error("[SupabaseSync] Supabase connection test failed:", error);
       throw error;
@@ -227,31 +234,24 @@ class SupabaseSyncService {
     }
   }
 
-  // Sync users from Supabase `public.users` directly to local SecureStore
+  // Sync non-secret user profiles from Edge Function `sync-tickets` to local SecureStore
   async syncUsersFromCloud(credentials: SyncCredentials): Promise<void> {
     if (!await this.isOnline()) {
       throw new Error("No internet connection available for user sync");
     }
-
-    console.log("[SupabaseSync] Syncing users directly from Supabase...");
-
-    let query = supabase
-      .from('users')
-      .select('code, pin_salt, pin_hash, user_name, phone, is_active, sync_version')
-      .order('updated_at', { ascending: false });
-
-    if (credentials.code === '001') {
-      query = query.neq('code', '001');
-    } else {
-      query = query.eq('code', credentials.code);
+    if (!isValidCode(credentials.code) || !credentials.pin) {
+      throw new Error('Authenticated user credentials are required for user sync');
     }
 
-    const { data, error } = await query;
-    if (error) {
-      throw new Error(`Failed to fetch users from Supabase: ${error.message}`);
-    }
+    console.log("[SupabaseSync] Syncing users via sync-tickets Edge Function...");
 
-    const users = (data ?? []) as CloudUserRow[];
+    const response = await invokeSyncFunction<{ users?: CloudUserRow[] }>({
+      action: 'sync-users',
+      code: credentials.code,
+      pin: credentials.pin,
+    });
+
+    const users = response?.users ?? [];
     const localUsersRaw = await SecureStore.getItemAsync(this.USERS_STORAGE_KEY);
     let localUsers: Array<{
       code: string;
@@ -290,8 +290,6 @@ class SupabaseSyncService {
       const mergedUser = {
         ...existingUser,
         code: cloudUser.code,
-        salt: cloudUser.pin_salt || existingUser?.salt,
-        hash: cloudUser.pin_hash || existingUser?.hash,
         userName: cloudUser.user_name ?? existingUser?.userName,
         phone: cloudUser.phone ?? existingUser?.phone,
         permissions: existingUser?.permissions ?? [],
@@ -321,21 +319,20 @@ class SupabaseSyncService {
     if (!isValidCode(request.code)) {
       throw new Error('Invalid user code');
     }
+    if (!request.pin) {
+      throw new Error('Active PIN is required to sync tickets');
+    }
 
     if (request.operation === 'delete') {
       if (!request.ticketId) {
         throw new Error('Missing ticket ID for delete');
       }
-      let deleteQuery = supabase.from('tickets').delete().eq('ticket_id', request.ticketId);
-      if (request.code !== '001') {
-        deleteQuery = deleteQuery
-          .eq('user_code', request.code)
-          .eq('code', request.code);
-      }
-      const { error } = await deleteQuery;
-      if (error) {
-        throw new Error(`Ticket delete failed: ${error.message}`);
-      }
+      await invokeSyncFunction({
+        action: 'delete-ticket',
+        code: request.code,
+        pin: request.pin,
+        ticketId: request.ticketId,
+      });
       return;
     }
 
@@ -367,40 +364,19 @@ class SupabaseSyncService {
       qr_data: ticket.qrData ?? null,
     };
 
-    if (request.operation === 'create') {
-      const { error } = await supabase
-        .from('tickets')
-        .upsert(payload, { onConflict: 'ticket_id', ignoreDuplicates: true });
-      if (error) {
-        throw new Error(`Ticket create failed: ${error.message}`);
-      }
-      return;
-    }
-
-    let updateQuery = supabase
-      .from('tickets')
-      .update(payload)
-      .eq('ticket_id', payload.ticket_id);
-    if (request.code !== '001') {
-      updateQuery = updateQuery
-        .eq('user_code', request.code)
-        .eq('code', request.code);
-    }
-    const { data, error } = await updateQuery
-      .select('ticket_id')
-      .maybeSingle();
-    if (error) {
-      throw new Error(`Ticket update failed: ${error.message}`);
-    }
-    if (!data) {
-      throw new Error('Ticket update failed: ticket not found for this user');
-    }
+    await invokeSyncFunction({
+      action: request.operation === 'create' ? 'create-ticket' : 'update-ticket',
+      code: request.code,
+      pin: request.pin,
+      ownerCode,
+      ticket: payload,
+    });
   }
 
-  // Get tickets directly from Supabase, scoped so regular users only see their own tickets
+  // Get tickets via Edge Function, scoped on the server so regular users only see their own tickets
   async getTicketsFromCloud(
     userCode: string,
-    _pin?: string,
+    pin?: string,
     filters?: {
       ticketCode?: string;
       ticketId?: string;
@@ -412,37 +388,24 @@ class SupabaseSyncService {
     if (!isValidCode(userCode)) {
       throw new Error('Invalid user code');
     }
-
-    const limit = typeof filters?.limit === 'number' ? filters.limit : 1000;
-    const offset = typeof filters?.offset === 'number' ? filters.offset : 0;
-
-    let query = supabase
-      .from('tickets')
-      .select('ticket_id, user_code, date, time, code, user_name, phone, numbers, prices, total, timestamp, qr_data')
-      .order('timestamp', { ascending: false })
-      .range(offset, offset + limit - 1);
-
-    if (userCode !== '001') {
-      query = query
-        .eq('user_code', userCode)
-        .eq('code', userCode);
-    }
-    if (filters?.ticketCode) {
-      query = query.eq('code', filters.ticketCode);
-    }
-    if (filters?.ticketId) {
-      query = query.eq('ticket_id', filters.ticketId);
-    }
-    if (filters?.date) {
-      query = query.eq('date', normalizeTicketDate(filters.date));
+    if (!pin) {
+      throw new Error('Active PIN is required to fetch tickets');
     }
 
-    const { data, error } = await query;
-    if (error) {
-      throw new Error(`Tickets could not be fetched: ${error.message}`);
-    }
+    const response = await invokeSyncFunction<{ tickets?: CloudTicketRow[] }>({
+      action: 'get-tickets',
+      code: userCode,
+      pin,
+      filters: {
+        ticketCode: filters?.ticketCode,
+        ticketId: filters?.ticketId,
+        date: filters?.date ? normalizeTicketDate(filters.date) : undefined,
+        limit: typeof filters?.limit === 'number' ? filters.limit : 1000,
+        offset: typeof filters?.offset === 'number' ? filters.offset : 0,
+      },
+    });
 
-    return ((data ?? []) as CloudTicketRow[]).map(item => {
+    return (response?.tickets ?? []).map(item => {
       const timestamp = item.timestamp ?? Date.now();
       return {
         ticketId: item.ticket_id,
@@ -460,7 +423,7 @@ class SupabaseSyncService {
     });
   }
 
-  // Add or update a user directly in Supabase `public.users`
+  // Add or update a user via Edge Function (admin 001 only)
   async addOrUpdateLocalUser(
     userCode: string,
     salt: string,
@@ -469,51 +432,43 @@ class SupabaseSyncService {
     phone: string | undefined,
     credentials: SyncCredentials,
   ): Promise<void> {
-    if (credentials.code !== '001') {
-      throw new Error('Only the admin can sync users');
+    if (credentials.code !== '001' || !credentials.pin) {
+      throw new Error('Only the authenticated admin can sync users');
     }
 
-    const { error } = await supabase.from('users').upsert(
-      {
-        code: userCode,
-        pin_salt: salt,
-        pin_hash: hash,
-        user_name: userName ?? null,
-        phone: phone ?? null,
-        is_active: true,
-        sync_version: Math.floor(Date.now() / 1000),
-      },
-      { onConflict: 'code' },
-    );
-    if (error) {
-      throw new Error(`User could not be saved to Supabase: ${error.message}`);
-    }
+    await invokeSyncFunction({
+      action: 'upsert-user',
+      code: credentials.code,
+      pin: credentials.pin,
+      userCode,
+      salt,
+      hash,
+      userName: userName ?? null,
+      phone: phone ?? null,
+    });
     console.log(`[SupabaseSync] ✅ Added/updated user ${userCode} in Supabase`);
   }
 
-  // Deactivate a user directly in Supabase `public.users`
+  // Deactivate a user via Edge Function (admin 001 only)
   async removeLocalUser(userCode: string, credentials: SyncCredentials): Promise<void> {
-    if (credentials.code !== '001') {
-      throw new Error('Only the admin can remove users');
+    if (credentials.code !== '001' || !credentials.pin) {
+      throw new Error('Only the authenticated admin can remove users');
     }
 
-    const { error } = await supabase
-      .from('users')
-      .update({ is_active: false })
-      .eq('code', userCode);
-    if (error) {
-      throw new Error(`User could not be removed from Supabase: ${error.message}`);
-    }
+    await invokeSyncFunction({
+      action: 'deactivate-user',
+      code: credentials.code,
+      pin: credentials.pin,
+      userCode,
+    });
     console.log(`[SupabaseSync] ✅ Deactivated user ${userCode} in Supabase`);
   }
 
-  // Verify a user PIN directly against `public.users` when not cached locally
+  // Verify a user PIN server-side via Edge Function (never returns pin_salt or pin_hash)
   async fetchUserCredentials(code: string, pin: string): Promise<{
     success: boolean;
     user?: {
       code: string;
-      pin_salt: string;
-      pin_hash: string;
       user_name?: string | null;
       phone?: string | null;
       is_active: boolean;
@@ -521,36 +476,27 @@ class SupabaseSyncService {
     error?: string;
   }> {
     try {
-      const { data: user, error } = await supabase
-        .from('users')
-        .select('code, pin_salt, pin_hash, user_name, phone, is_active')
-        .eq('code', code)
-        .eq('is_active', true)
-        .maybeSingle();
+      const response = await invokeSyncFunction<{
+        success?: boolean;
+        user?: {
+          code: string;
+          user_name?: string | null;
+          phone?: string | null;
+          is_active: boolean;
+        };
+      }>({
+        action: 'verify-user',
+        code,
+        pin,
+      });
 
-      if (error) {
-        throw new Error(error.message);
-      }
-
-      if (!user || !user.pin_salt || !user.pin_hash) {
-        return { success: false, error: 'User not found in remote database' };
-      }
-
-      const computedHash = await hashPin(pin, user.pin_salt);
-      if (!constantTimeEqual(computedHash.toLowerCase(), user.pin_hash.toLowerCase())) {
-        return { success: false, error: 'Invalid PIN' };
+      if (!response?.success || !response.user) {
+        return { success: false, error: 'User not found or invalid PIN' };
       }
 
       return {
         success: true,
-        user: {
-          code: user.code,
-          pin_salt: user.pin_salt,
-          pin_hash: computedHash,
-          user_name: user.user_name,
-          phone: user.phone,
-          is_active: true,
-        },
+        user: response.user,
       };
     } catch (error) {
       console.error("[SupabaseSync] Remote PIN verification failed:", error);
@@ -559,6 +505,33 @@ class SupabaseSyncService {
         error: error instanceof Error ? error.message : 'Unknown error occurred',
       };
     }
+  }
+
+  async updateAgendaSettings(credentials: SyncCredentials, settings: unknown): Promise<void> {
+    if (credentials.code !== '001' || !credentials.pin) {
+      throw new Error('Only the authenticated admin can update agenda settings');
+    }
+    await invokeSyncFunction({
+      action: 'update-agenda-settings',
+      code: credentials.code,
+      pin: credentials.pin,
+      settings,
+    });
+  }
+
+  async saveAgendaNumbers(
+    credentials: SyncCredentials,
+    rows: Array<{ date: string; number: string }>,
+  ): Promise<void> {
+    if (credentials.code !== '001' || !credentials.pin) {
+      throw new Error('Only the authenticated admin can save agenda numbers');
+    }
+    await invokeSyncFunction({
+      action: 'save-agenda-numbers',
+      code: credentials.code,
+      pin: credentials.pin,
+      rows,
+    });
   }
 }
 

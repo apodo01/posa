@@ -1,5 +1,8 @@
 const WebSocket = require('ws');
 const config = require('./config');
+const { createRelayGuard, extractDeviceId } = require('./relay-security');
+
+const guard = createRelayGuard(config);
 
 // Simple rate limiting store (in production, use Redis)
 const rateLimitStore = new Map();
@@ -26,26 +29,24 @@ function checkRateLimit(ip) {
   return true;
 }
 
-// Authentication function
-function authenticate(token) {
-  if (!config.AUTH_REQUIRED) return true;
-  if (!token) return false;
-
-  // Simple token check (in production, use JWT verification)
-  return token === config.API_KEY;
-}
-
 // Create WebSocket server on configured port
 const wss = new WebSocket.Server({
   host: '0.0.0.0',
   port: config.SIMPLE_WS_PORT,
-  // Add basic auth check
+  // Enforce LAN-only, pairing key, rate limit, and 2-device pairing cap
   verifyClient: (info, callback) => {
-    const token = info.req.headers['sec-websocket-protocol'] ||
-                  info.req.url.split('token=')[1]?.split('&')[0];
+    const auth = guard.authorizeRequest(info.req);
+    if (!auth.ok) {
+      callback(false, auth.status, auth.error);
+      return;
+    }
 
-    if (config.AUTH_REQUIRED && !authenticate(token)) {
-      callback(false, 401, 'Unauthorized');
+    const parsed = new URL(info.req.url, `http://${info.req.headers.host || 'localhost'}`);
+    const channel = parsed.searchParams.get('channel') || config.DEFAULT_CHANNEL;
+    const deviceId = extractDeviceId(info.req);
+    const slotCheck = guard.canAcquireChannelSlot(channel, deviceId);
+    if (!slotCheck.ok) {
+      callback(false, slotCheck.status, slotCheck.error);
       return;
     }
 
@@ -71,8 +72,16 @@ const clients = new Map();
 const cleanupIntervals = [];
 
 wss.on('connection', function connection(ws, req) {
-  const clientId = `client-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  clients.set(ws, { id: clientId, ip: req.socket.remoteAddress });
+  const parsed = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const rawChannel = parsed.searchParams.get('channel') || config.DEFAULT_CHANNEL;
+  const rawDeviceId = extractDeviceId(req);
+  const slot = guard.acquireChannelSlot(rawChannel, rawDeviceId);
+  if (!slot.ok) {
+    ws.close(1008, slot.error);
+    return;
+  }
+  const clientId = slot.deviceId;
+  clients.set(ws, { id: clientId, channel: slot.channel, ip: req.socket.remoteAddress });
   
   console.log(`New client connected: ${clientId} from ${req.socket.remoteAddress}`);
   console.log(`Total connected clients: ${clients.size}`);
@@ -107,6 +116,10 @@ wss.on('connection', function connection(ws, req) {
   });
 
   ws.on('close', function close() {
+    const info = clients.get(ws);
+    if (info) {
+      guard.releaseChannelSlot(info.channel, info.id);
+    }
     clients.delete(ws);
     console.log(`Client ${clientId} disconnected`);
     console.log(`Total connected clients: ${clients.size}`);

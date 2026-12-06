@@ -2,7 +2,7 @@
 import { AgendaSettings } from "@/models/AgendaSettings";
 import { MonthlyAgenda, Ra9mRabee7 } from "@/models/Ra9mRabee7";
 import { Ticket } from "@/models/Ticket";
-import { Json, supabase } from "@/utils/supabase";
+import { supabase } from "@/utils/supabase";
 import * as Network from 'expo-network';
 import { SupabaseSync } from './supabaseSync_new';
 import { authStore } from './auth/store';
@@ -35,38 +35,36 @@ class CloudSyncService {
     console.log("[CloudSync] Fetching tickets from Supabase...");
 
     const session = authStore.getSession();
-    const userCode = session.code;
-
-    if (!userCode) {
+    if (!session.code) {
       console.log("[CloudSync] No user code available in session, skipping ticket fetch");
       return [];
     }
 
-    const tickets = await SupabaseSync.getTicketsFromCloud(userCode);
-    console.log(`[CloudSync] Fetched ${tickets.length} tickets for user ${userCode}`);
+    const credentials = await authStore.getTicketSyncCredentials();
+    const tickets = await SupabaseSync.getTicketsFromCloud(credentials.code, credentials.pin);
+    console.log(`[CloudSync] Fetched ${tickets.length} tickets for user ${credentials.code}`);
     return tickets;
   }
 
   async getTicketsByCodeAndDate(code: string, date: Date): Promise<Ticket[]> {
     const session = authStore.getSession();
-    const sessionCode = session.code;
-
-    if (!sessionCode) {
+    if (!session.code) {
       console.log("[CloudSync] No active session, skipping ticket fetch");
       return [];
     }
 
-    if (sessionCode !== '001' && code !== sessionCode) {
+    if (session.code !== '001' && code !== session.code) {
       throw new Error('Not authorized to fetch tickets for another user');
     }
     if (!Number.isFinite(date.getTime())) {
       throw new Error('Invalid ticket date');
     }
 
-    const targetCode = sessionCode === '001' ? code : sessionCode;
+    const credentials = await authStore.getTicketSyncCredentials();
+    const targetCode = credentials.code === '001' ? code : credentials.code;
     const targetDate = getLocalDateString(date);
     console.log(`[CloudSync] Fetching tickets for code ${targetCode} on date ${targetDate}...`);
-    const tickets = await SupabaseSync.getTicketsFromCloud(sessionCode, undefined, {
+    const tickets = await SupabaseSync.getTicketsFromCloud(credentials.code, credentials.pin, {
       ticketCode: targetCode,
       date: targetDate,
     });
@@ -77,25 +75,21 @@ class CloudSyncService {
   async createTicketInCloud(ticket: Ticket): Promise<void> {
     console.log(`[CloudSync] Creating ticket ${ticket.ticketId}...`);
 
-    const session = authStore.getSession();
-    const userCode = session.code;
-
-    if (!userCode) {
-      throw new Error("No user code available in session for creation");
-    }
-    if (userCode !== '001' && ticket.code !== userCode) {
+    const credentials = await authStore.getTicketSyncCredentials();
+    if (credentials.code !== '001' && ticket.code !== credentials.code) {
       throw new Error("Not authorized to create a ticket for another user");
     }
 
     const ticketCode = ticket.code;
     const ticketOwnerCode =
-      userCode === '001' && ticketCode && /^\d{3}$/.test(ticketCode)
+      credentials.code === '001' && ticketCode && /^\d{3}$/.test(ticketCode)
         ? ticketCode
-        : userCode;
+        : credentials.code;
 
     await SupabaseSync.syncTicketOperation({
       operation: 'create',
-      code: userCode,
+      code: credentials.code,
+      pin: credentials.pin,
       ownerCode: ticketOwnerCode,
       ticket,
     });
@@ -105,25 +99,21 @@ class CloudSyncService {
   async updateTicketInCloud(ticket: Ticket): Promise<void> {
     console.log(`[CloudSync] Updating ticket ${ticket.ticketId}...`);
 
-    const session = authStore.getSession();
-    const userCode = session.code;
-
-    if (!userCode) {
-      throw new Error("No user code available in session for update");
-    }
-    if (userCode !== '001' && ticket.code !== userCode) {
+    const credentials = await authStore.getTicketSyncCredentials();
+    if (credentials.code !== '001' && ticket.code !== credentials.code) {
       throw new Error("Not authorized to update a ticket for another user");
     }
 
     const ticketCode = ticket.code;
     const ticketOwnerCode =
-      userCode === '001' && ticketCode && /^\d{3}$/.test(ticketCode)
+      credentials.code === '001' && ticketCode && /^\d{3}$/.test(ticketCode)
         ? ticketCode
-        : userCode;
+        : credentials.code;
 
     await SupabaseSync.syncTicketOperation({
       operation: 'update',
-      code: userCode,
+      code: credentials.code,
+      pin: credentials.pin,
       ownerCode: ticketOwnerCode,
       ticket,
     });
@@ -133,19 +123,15 @@ class CloudSyncService {
   async deleteTicketInCloud(ticketId: string): Promise<void> {
     console.log(`[CloudSync] Deleting ticket ${ticketId}...`);
 
-    const session = authStore.getSession();
-    const userCode = session.code;
-
-    if (!userCode) {
-      throw new Error("No user code available in session for deletion");
-    }
+    const credentials = await authStore.getTicketSyncCredentials();
 
     await SupabaseSync.syncTicketOperation({
       operation: 'delete',
-      code: userCode,
+      code: credentials.code,
+      pin: credentials.pin,
       ticketId,
     });
-    console.log(`[CloudSync] ✅ Ticket ${ticketId} deleted for user ${userCode}`);
+    console.log(`[CloudSync] ✅ Ticket ${ticketId} deleted for user ${credentials.code}`);
   }
 
   // -------------------------------------------------
@@ -164,20 +150,8 @@ class CloudSyncService {
 
   async updateAgendaSettings(settings: AgendaSettings): Promise<void> {
     console.log("[CloudSync] Updating agenda settings...");
-    const { error } = await supabase
-      .from("agenda_settings")
-      .upsert(
-        {
-          id: "default",
-          settings: settings as unknown as Json,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "id" }
-      );
-    if (error) {
-      console.error("[CloudSync] updateAgendaSettings error:", error.message);
-      throw error;
-    }
+    const credentials = await authStore.getTicketSyncCredentials();
+    await SupabaseSync.updateAgendaSettings(credentials, settings);
     console.log("[CloudSync] ✅ Agenda settings updated");
   }
 
@@ -246,13 +220,8 @@ class CloudSyncService {
     }));
 
     if (rows.length > 0) {
-      const { error } = await (supabase.from("agenda_numbers") as any)
-        .upsert(rows, { onConflict: "date" });
-
-      if (error) {
-        console.error("[CloudSync] Failed to save monthly agenda:", error);
-        throw error;
-      }
+      const credentials = await authStore.getTicketSyncCredentials();
+      await SupabaseSync.saveAgendaNumbers(credentials, rows);
     }
 
     return {

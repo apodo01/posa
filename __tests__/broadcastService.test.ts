@@ -1,4 +1,11 @@
-import { broadcastService, type BroadcastPayload, type BroadcastTransport } from '../services/broadcastService';
+import {
+  broadcastService,
+  HTTPTransport,
+  isLocalNetworkUrl,
+  SocketIOTransport,
+  type BroadcastPayload,
+  type BroadcastTransport,
+} from '../services/broadcastService';
 
 describe('broadcastService incoming transport messages', () => {
   it('sends scan result messages to connected device transports', async () => {
@@ -57,5 +64,20 @@ describe('broadcastService incoming transport messages', () => {
 
     unsubscribe();
     broadcastService.removeTransport(transport);
+  });
+
+  it('allows only local network URLs and requires a pairing key for relay transports', () => {
+    expect(isLocalNetworkUrl('ws://192.168.1.100:8081')).toBe(true);
+    expect(isLocalNetworkUrl('http://10.0.0.5:3000')).toBe(true);
+    expect(isLocalNetworkUrl('ws://localhost:8080')).toBe(true);
+    expect(isLocalNetworkUrl('wss://example.com:8081')).toBe(false);
+    expect(isLocalNetworkUrl('http://8.8.8.8:3000')).toBe(false);
+
+    expect(() => new SocketIOTransport('wss://example.com:8081', 'dev-a', 'default', 'key')).toThrow(
+      'Only local network URLs',
+    );
+    expect(() => new HTTPTransport('http://192.168.1.100:3000', 'default', '')).toThrow(
+      'Pairing key is required',
+    );
   });
 });

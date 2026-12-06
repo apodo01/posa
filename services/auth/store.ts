@@ -46,11 +46,15 @@ let initializationPromise: Promise<void> | null = null;
 let adminPinWritePromise: Promise<void> | null = null;
 let activePin: string | null = null;
 
+async function generateHexToken(byteCount = 16): Promise<string> {
+  const bytes = await Crypto.getRandomBytesAsync(byteCount);
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 async function ensureDeviceId(): Promise<string> {
   let id = await SecureStore.getItemAsync(SECURE_KEYS.deviceId, { keychainService: SECURE_KEYS.deviceId });
   if (!id) {
-    // Generate a random device id
-    id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    id = await generateHexToken(16);
     await SecureStore.setItemAsync(SECURE_KEYS.deviceId, id, { keychainService: SECURE_KEYS.deviceId });
   }
   MEMORY.deviceId = id;
@@ -109,8 +113,7 @@ async function writeAdminCredential(pin: string, replace: boolean): Promise<void
       if (existingHash === existingCredential.hash) return;
       throw new Error('Admin PIN is already configured on this device');
     }
-    const bytes = await Crypto.getRandomBytesAsync(16);
-    const salt = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    const salt = await generateHexToken(16);
     const hash = await hashPin(pin, salt);
     await SecureStore.setItemAsync(SECURE_KEYS.adminPinSalt, salt, { keychainService: SECURE_KEYS.adminPinSalt });
     await SecureStore.setItemAsync(SECURE_KEYS.adminPinHash, hash, { keychainService: SECURE_KEYS.adminPinHash });
@@ -210,11 +213,6 @@ export const authStore = {
     MEMORY.adminElevated = false;
     activePin = null;
     MEMORY.locked = true;
-  },
-
-  async remoteUnlock(): Promise<void> {
-    MEMORY.locked = false;
-    MEMORY.failCount = 0;
   },
 
   // Enhanced PIN authentication with explicit local-first, then Supabase fallback logic
@@ -366,11 +364,10 @@ export const authStore = {
         return { success: false, error: result.error || 'Failed to fetch user credentials' };
       }
 
-      const user = result.user;
-      console.log(`[AuthStore] User ${code} found in Supabase, verifying PIN`);
-      const inputHash = await hashPin(pin, user.pin_salt);
-      console.log(`[AuthStore] ✅ PIN verification successful for user ${code} from Supabase`);
-      await this.storeUserLocally(code, user.pin_salt, inputHash);
+      console.log(`[AuthStore] User ${code} verified via Supabase Edge Function`);
+      const localSalt = await generateHexToken(16);
+      const localHash = await hashPin(pin, localSalt);
+      await this.storeUserLocally(code, localSalt, localHash);
       return { success: true };
     } catch (error) {
       console.error('[AuthStore] Error fetching user from Supabase:', error);
@@ -438,15 +435,9 @@ export const authStore = {
         throw new Error('No internet connection available');
       }
 
-      // Initialize sync service
-      await this.initializeSyncService();
-
       // Sync users from cloud
       const credentials = await this.getTicketSyncCredentials();
       await SupabaseSync.syncUsersFromCloud(credentials);
-
-      // Wait a moment for data to be available
-      await new Promise<void>(resolve => setTimeout(() => resolve(), 1000));
 
       console.log('[AuthStore] ✅ On-demand user sync completed');
     } catch (error) {
@@ -458,9 +449,9 @@ export const authStore = {
   // Check internet connectivity
   async checkInternetConnectivity(): Promise<boolean> {
     try {
-      // Use NetInfo to check connectivity
+      // Use NetInfo to check connectivity (isInternetReachable may be null on startup)
       const state = await NetInfo.fetch();
-      return state.isConnected === true && state.isInternetReachable === true;
+      return state.isConnected === true && state.isInternetReachable !== false;
     } catch (error) {
       console.error('[AuthStore] Error checking connectivity:', error);
       return false;
@@ -544,7 +535,7 @@ export const authStore = {
     const credentials = await this.getTicketSyncCredentials();
     if (credentials.code !== '001') throw new Error('Only the admin can manage users');
 
-    const salt = Math.random().toString(36).slice(2);
+    const salt = await generateHexToken(16);
     const hash = await hashPin(pin, salt);
     const raw = (await SecureStore.getItemAsync(SECURE_KEYS.users)) || '[]';
     let list: Array<{ code: string; salt: string; hash: string; userName?: string; phone?: string; permissions?: string[] }> = [];
@@ -590,25 +581,6 @@ export const authStore = {
 
     const inputHash = await hashPin(pin, user.salt);
     return inputHash === user.hash;
-  },
-
-  // Simplified authentication for users without PIN data
-  async authenticateSimplified(code: string): Promise<boolean> {
-    let raw = await SecureStore.getItemAsync(SECURE_KEYS.users);
-    let list: Array<{ code: string; salt: string; hash: string; userName?: string; phone?: string; permissions?: string[] }> = [];
-    if (raw) {
-      try { list = JSON.parse(raw); } catch {}
-    }
-    let user = list.find(u => u.code === code);
-
-    if (!user) {
-      console.log(`[AuthStore] User ${code} not found for simplified authentication`);
-      return false;
-    }
-
-    // For simplified schema, just check if user exists
-    console.log(`[AuthStore] ✅ Simplified authentication successful for user ${code}`);
-    return true;
   },
 
   async getUser(code: string): Promise<{ code: string; userName?: string; phone?: string; permissions?: string[] } | null> {

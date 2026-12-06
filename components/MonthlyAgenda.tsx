@@ -65,6 +65,7 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
   const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
   const [numbers, setNumbers] = useState<Ra9mRabee7[]>([]);
   const [inputNumber, setInputNumber] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
   const [sessionCode, setSessionCode] = useState(authStore.getSession().code);
   const isAdmin = sessionCode === '001';
   const isLandscape = orientation === 'landscape';
@@ -143,40 +144,50 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
   };
 
   const handleNumberSubmit = async () => {
-    if (!selectedDate) return;
+    if (!selectedDate || isSaving) return;
     
     if (!isValidRa9mRabee7Number(inputNumber)) {
       Alert.alert('Error', 'Please enter a valid 3-digit number');
       return;
     }
 
-    if (!selectedDate) return;
-
-    // Create a new date object for the selected date without time component
     const normalizedDate = new Date(
       selectedDate.getFullYear(),
       selectedDate.getMonth(),
       selectedDate.getDate()
     );
-    
-    console.log('Submitting number:', {
-      date: normalizedDate.toISOString(),
-      number: inputNumber
-    });
-    
-    const success = await ra9mRabee7Service.addNumber(
-      normalizedDate,
-      inputNumber
-    );
+    const dateKey = [
+      normalizedDate.getFullYear(),
+      String(normalizedDate.getMonth() + 1).padStart(2, '0'),
+      String(normalizedDate.getDate()).padStart(2, '0'),
+    ].join('-');
 
-    if (success) {
-      const agenda = await fetchNumbers();
-      setNumbers(agenda.numbers);
+    setIsSaving(true);
+    try {
+      const success = await ra9mRabee7Service.addNumber(normalizedDate, inputNumber);
+      if (!success) {
+        Alert.alert('Error', 'Failed to save the number locally. Please try again.');
+        return;
+      }
+
+      setNumbers(currentNumbers => [
+        ...currentNumbers.filter(number => number.date.slice(0, 10) !== dateKey),
+        { date: `${dateKey}T00:00:00`, number: inputNumber },
+      ]);
       onNumberAdded?.(selectedDate.toISOString(), inputNumber);
       setSelectedDate(null);
       setInputNumber('');
-    } else {
-      Alert.alert('Error', 'Failed to save the number. Please try again.');
+
+      void fetchNumbers().then(agenda => {
+        setNumbers(agenda.numbers);
+      }).catch(error => {
+        console.error('[MonthlyAgenda] Failed to refresh numbers after saving:', error);
+      });
+    } catch (error) {
+      console.error('[MonthlyAgenda] Failed to save agenda number:', error);
+      Alert.alert('Error', 'Failed to save the number locally. Please try again.');
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -250,7 +261,10 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
   };
 
   return (
-    <ScrollView style={[styles.container, isLandscape && styles.containerLandscape]}>
+    <ScrollView
+      style={[styles.container, isLandscape && styles.containerLandscape]}
+      keyboardShouldPersistTaps="handled"
+    >
       <View style={[styles.header, isLandscape && styles.headerLandscape]}>
         <TouchableOpacity onPress={() => changeMonth(-1)}>
           <Text style={[styles.headerButton, isLandscape && styles.headerButtonLandscape]}>←</Text>
@@ -289,8 +303,11 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
           <TouchableOpacity 
             style={[styles.submitButton, isLandscape && styles.submitButtonLandscape]}
             onPress={handleNumberSubmit}
+            disabled={isSaving}
           >
-            <Text style={[styles.submitButtonText, isLandscape && styles.submitButtonTextLandscape]}>Save</Text>
+            <Text style={[styles.submitButtonText, isLandscape && styles.submitButtonTextLandscape]}>
+              {isSaving ? 'Saving...' : 'Save'}
+            </Text>
           </TouchableOpacity>
         </View>
       )}

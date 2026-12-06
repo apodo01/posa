@@ -39,10 +39,11 @@ const config = {
   // CORS origins (not applicable in React Native)
   CORS_ORIGINS: ['http://localhost:3000', 'http://127.0.0.1:3000'],
 
-  // Authentication settings (simplified for React Native)
-  AUTH_REQUIRED: false,
+  // Authentication & pairing settings (local network only, max 2 paired devices per channel)
+  LOCAL_NETWORK_ONLY: true,
+  MAX_PEERS_PER_CHANNEL: 2,
+  AUTH_REQUIRED: true,
   API_KEY: null,
-  JWT_SECRET: 'your-secret-key-change-in-production',
 
   // Rate limiting (not applicable in React Native)
   RATE_LIMIT_WINDOW: 60000, // 1 minute

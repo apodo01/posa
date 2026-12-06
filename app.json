@@ -1,23 +1,23 @@
 {
   "expo": {
-    "name": "S",
-    "slug": "s",
-    "version": "1.0.0",
+    "name": "AWRA",
+    "slug": "awra",
+    "version": "1.0.1",
     "orientation": "default",
     "icon": "assets/images/icon.png",
-    "scheme": "s",
+    "scheme": "awra",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.apodo01org.s"
+      "bundleIdentifier": "com.apodo01org.awra"
     },
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "assets/images/adaptive-icon.png",
         "backgroundColor": "#ffffff"
       },
-      "package": "com.apodo01org.s",
+      "package": "com.apodo01org.awra",
       "ndkVersion": "30.0.16248370",
       "permissions": [
         "android.permission.ACCESS_FINE_LOCATION",

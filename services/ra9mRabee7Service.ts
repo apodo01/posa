@@ -1,4 +1,8 @@
-import { MonthlyAgenda, createEmptyMonthlyAgenda } from '@/models/Ra9mRabee7';
+import {
+  MonthlyAgenda,
+  createEmptyMonthlyAgenda,
+  isValidRa9mRabee7Number,
+} from '@/models/Ra9mRabee7';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { authStore } from './auth/store';
 import { CloudSync } from './cloudSync';
@@ -36,42 +40,74 @@ class Ra9mRabee7Service {
     return `${year}-${month.toString().padStart(2, '0')}`;
   }
 
-  async getMonthlyAgenda(month: number, year: number): Promise<MonthlyAgenda> {
-    const key = this.getMonthKey(month, year);
-    let localAgenda: MonthlyAgenda | null = this.cache[key] || null;
-    try {
-      if (!localAgenda) {
-        const storedData = await AsyncStorage.getItem(`${STORAGE_KEY}_${key}`);
-        if (storedData) {
-          localAgenda = JSON.parse(storedData) as MonthlyAgenda;
-        }
-      }
-    } catch (error) {
-      console.error('Error loading monthly agenda:', error);
-    }
+  private getDateKey(date: Date): string {
+    return [
+      date.getFullYear(),
+      String(date.getMonth() + 1).padStart(2, '0'),
+      String(date.getDate()).padStart(2, '0'),
+    ].join('-');
+  }
 
-    const agenda = localAgenda || createEmptyMonthlyAgenda(month, year);
-    if (await CloudSync.isOnline()) {
-      try {
-        const cloudAgenda = await CloudSync.getMonthlyAgenda(month, year);
-        if (cloudAgenda) {
-          const merged = this.mergeAgendas(agenda, cloudAgenda);
-          await this.storeAgenda(key, merged);
-          return merged;
-        }
+  private async loadLocalAgenda(key: string, month: number, year: number): Promise<MonthlyAgenda> {
+    const cachedAgenda = this.cache[key];
+    if (cachedAgenda) return cachedAgenda;
 
-        if (agenda.numbers.length > 0) {
-          const saved = await CloudSync.saveMonthlyAgenda(agenda);
-          await this.storeAgenda(key, saved);
-          return saved;
-        }
-      } catch (error) {
-        console.error('[Ra9mRabee7Service] Failed to sync monthly agenda from Supabase:', error);
-      }
-    }
-
+    const storedData = await AsyncStorage.getItem(`${STORAGE_KEY}_${key}`);
+    const agenda = storedData
+      ? JSON.parse(storedData) as MonthlyAgenda
+      : createEmptyMonthlyAgenda(month, year);
     this.cache[key] = agenda;
     return agenda;
+  }
+
+  async getMonthlyAgenda(month: number, year: number): Promise<MonthlyAgenda> {
+    const key = this.getMonthKey(month, year);
+    let agenda: MonthlyAgenda;
+    try {
+      agenda = await this.loadLocalAgenda(key, month, year);
+    } catch (error) {
+      console.error('Error loading monthly agenda:', error);
+      agenda = createEmptyMonthlyAgenda(month, year);
+    }
+
+    if (!(await CloudSync.isOnline())) {
+      this.cache[key] = agenda;
+      return agenda;
+    }
+
+    let cloudAgenda: MonthlyAgenda;
+    try {
+      cloudAgenda = (await CloudSync.getMonthlyAgenda(month, year)) ||
+        createEmptyMonthlyAgenda(month, year);
+    } catch (error) {
+      console.error('[Ra9mRabee7Service] Failed to fetch monthly agenda from Supabase:', error);
+      this.cache[key] = agenda;
+      return agenda;
+    }
+
+    const merged = this.mergeAgendas(agenda, cloudAgenda);
+    await this.storeAgenda(key, merged);
+
+    if (this.hasUnsyncedNumbers(agenda, cloudAgenda)) {
+      try {
+        const saved = await CloudSync.saveMonthlyAgenda(merged);
+        await this.storeAgenda(key, saved);
+        return saved;
+      } catch (error) {
+        console.warn('[Ra9mRabee7Service] Agenda is saved locally; cloud sync will retry on a later fetch:', error);
+      }
+    }
+
+    return merged;
+  }
+
+  private hasUnsyncedNumbers(localAgenda: MonthlyAgenda, cloudAgenda: MonthlyAgenda): boolean {
+    const cloudNumbers = new Map(
+      cloudAgenda.numbers.map(number => [number.date.slice(0, 10), number.number]),
+    );
+    return localAgenda.numbers.some(
+      number => cloudNumbers.get(number.date.slice(0, 10)) !== number.number,
+    );
   }
 
   private mergeAgendas(first: MonthlyAgenda, second: MonthlyAgenda): MonthlyAgenda {
@@ -95,10 +131,25 @@ class Ra9mRabee7Service {
     this.cache[key] = agenda;
   }
 
+  private async syncAgendaToCloud(key: string, agenda: MonthlyAgenda): Promise<void> {
+    try {
+      if (await CloudSync.isOnline()) {
+        const savedAgenda = await CloudSync.saveMonthlyAgenda(agenda);
+        await this.storeAgenda(key, savedAgenda);
+      }
+    } catch (error) {
+      console.warn('[Ra9mRabee7Service] Number saved locally; cloud sync will retry on a later fetch:', error);
+    }
+  }
+
   async addNumber(date: Date, number: string): Promise<boolean> {
     const session = authStore.getSession();
     if (session.code !== '001') {
       console.error('[Ra9mRabee7Service] Only admin 001 can add agenda numbers.');
+      return false;
+    }
+    if (!Number.isFinite(date.getTime()) || !isValidRa9mRabee7Number(number)) {
+      console.error('[Ra9mRabee7Service] Cannot save an invalid agenda date or number.');
       return false;
     }
     const userCode = session.code;
@@ -113,48 +164,19 @@ class Ra9mRabee7Service {
     const key = this.getMonthKey(month, year);
 
     try {
-      const agenda = await this.getMonthlyAgenda(month, year);
-      
-      // Remove any existing number for this date
-      const targetDay = date.getDate();
-      const targetMonth = date.getMonth();
-      const targetYear = date.getFullYear();
-      
-      agenda.numbers = agenda.numbers.filter(n => {
-        const storedDate = new Date(n.date);
-        return storedDate.getDate() !== targetDay || 
-               storedDate.getMonth() !== targetMonth ||
-               storedDate.getFullYear() !== targetYear;
-      });
-
-      // Add new number
-      // Use local date instead of UTC for consistency with ticket dates
-      const normalizedDate = new Date(targetYear, targetMonth, targetDay);
-      
+      const agenda = await this.loadLocalAgenda(key, month, year);
+      const dateKey = this.getDateKey(date);
+      agenda.numbers = agenda.numbers.filter(n => n.date.slice(0, 10) !== dateKey);
       agenda.numbers.push({
-        // Store date in local ISO format for consistency with tickets
-        date: normalizedDate.getFullYear() + '-' + 
-              String(normalizedDate.getMonth() + 1).padStart(2, '0') + '-' + 
-              String(normalizedDate.getDate()).padStart(2, '0') + 'T' + 
-              String(normalizedDate.getHours()).padStart(2, '0') + ':' + 
-              String(normalizedDate.getMinutes()).padStart(2, '0') + ':' + 
-              String(normalizedDate.getSeconds()).padStart(2, '0'),
+        date: `${dateKey}T00:00:00`,
         number,
         addedBy: userCode,
         timestamp: Date.now()
       });
-      
-      // Sort numbers by date for consistency
       agenda.numbers.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
-      // Save to storage
       await this.storeAgenda(key, agenda);
-
-      if (await CloudSync.isOnline()) {
-        const savedAgenda = await CloudSync.saveMonthlyAgenda(agenda);
-        await this.storeAgenda(key, savedAgenda);
-      }
-
+      void this.syncAgendaToCloud(key, agenda);
       return true;
     } catch (error) {
       console.error('Error adding number:', error);
