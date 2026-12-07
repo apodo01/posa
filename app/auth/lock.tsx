@@ -2,7 +2,7 @@ import NumericAuthInput from '@/components/Auth/NumericAuthInput';
 import { authStore } from '@/services/auth/store';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity } from 'react-native';
+import { ScrollView, StyleSheet, Text } from 'react-native';
 import { AppPalette } from '@/constants/Colors';
 
 export default function LockScreen() {
@@ -13,7 +13,6 @@ export default function LockScreen() {
   const [, setTick] = useState(0);
   const [firstAdminPin, setFirstAdminPin] = useState('');
   const [message, setMessage] = useState<string | null>(null);
-  const [resettingAdminPin, setResettingAdminPin] = useState(false);
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -71,7 +70,7 @@ export default function LockScreen() {
       return result.success;
     } catch (error) {
       console.error('[Auth] PIN sign-in failed:', error);
-      setMessage('Sign-in failed while accessing secure storage. Please restart the app or reset the admin PIN.');
+      setMessage('Sign-in failed while accessing secure storage. Please restart the app and try again.');
       return false;
     }
   }, [code]);
@@ -83,35 +82,13 @@ export default function LockScreen() {
     return true;
   }, []);
 
-  const beginAdminPinReset = useCallback(() => {
-    setFirstAdminPin('');
-    setResettingAdminPin(true);
-    setMessage('Set a new PIN, then verify device ownership to save it.');
-    setPhase('setupAdminPin');
-  }, []);
-
-  const cancelAdminPinReset = useCallback(() => {
-    const wasResetting = resettingAdminPin;
-    setResettingAdminPin(false);
-    setMessage(null);
-    setPhase(wasResetting ? 'pin' : 'code');
-  }, [resettingAdminPin]);
-
   const confirmAdminPin = useCallback(async (pin: string) => {
     if (pin !== firstAdminPin) {
       setMessage('PINs do not match. Try confirming again.');
       return false;
     }
     try {
-      if (resettingAdminPin) {
-        const reset = await authStore.resetAdminPin(pin);
-        if (!reset.success) {
-          setMessage(reset.error || 'Could not reset the admin PIN.');
-          return false;
-        }
-      } else {
-        await authStore.setAdminPin(pin);
-      }
+      await authStore.setAdminPin(pin);
       const result = await authStore.authenticateDetailed('001', pin);
       if (result.success) {
         setTick(t => t + 1);
@@ -122,19 +99,18 @@ export default function LockScreen() {
     } catch (error) {
       console.error('[Auth] Failed to configure admin PIN:', error);
       if (error instanceof Error && error.message === 'Admin PIN is already configured on this device') {
-        setResettingAdminPin(false);
         setPhase('pin');
-        setMessage('An admin PIN is already saved on this device. Enter the saved PIN or reset it with device authentication.');
+        setMessage('An admin PIN is already saved on this device. Enter the saved PIN.');
         return false;
       }
       setMessage('Could not securely save the admin PIN. Please try again.');
       return false;
     }
-  }, [firstAdminPin, resettingAdminPin]);
+  }, [firstAdminPin]);
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.wrap}>
-      {phase !== 'code' && <Text style={styles.title}>Admin Access</Text>}
+      {phase !== 'code' && code !== '001' && <Text style={styles.title}>Admin Access</Text>}
       {phase === 'code' ? (
         <NumericAuthInput length={3} onSubmit={submitCode} mask={false} />
       ) : phase === 'setupAdminPin' ? (
@@ -143,18 +119,8 @@ export default function LockScreen() {
         <NumericAuthInput label="Confirm admin PIN" length={8} onSubmit={confirmAdminPin} />
       ) : (
         <>
-          <NumericAuthInput label="PIN" length={length} onSubmit={submitPin} />
+          <NumericAuthInput label={code === '001' ? undefined : 'PIN'} length={length} onSubmit={submitPin} />
         </>
-      )}
-      {phase === 'pin' && code === '001' && (
-        <TouchableOpacity onPress={beginAdminPinReset} style={styles.resetButton}>
-          <Text style={styles.resetText}>Reset admin PIN with device authentication</Text>
-        </TouchableOpacity>
-      )}
-      {(resettingAdminPin || phase === 'setupAdminPin' || phase === 'confirmAdminPin') && (
-        <TouchableOpacity onPress={cancelAdminPinReset} style={styles.resetButton}>
-          <Text style={styles.resetText}>Cancel PIN setup</Text>
-        </TouchableOpacity>
       )}
       {message && <Text style={styles.note}>{message}</Text>}
     </ScrollView>
@@ -167,6 +133,4 @@ const styles = StyleSheet.create({
   title: { fontSize: 20, fontWeight: '800', marginBottom: 12, color: AppPalette.text },
   subtitle: { fontSize: 16, fontWeight: '700', marginTop: 8, marginBottom: 8, color: AppPalette.text },
   note: { marginTop: 16, color: AppPalette.mutedText, textAlign: 'center' },
-  resetButton: { marginTop: 16, padding: 8 },
-  resetText: { color: AppPalette.primary, fontWeight: '600' },
 });

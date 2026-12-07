@@ -1,11 +1,9 @@
 import NetInfo from '@react-native-community/netinfo';
 import * as Crypto from 'expo-crypto';
-import * as LocalAuthentication from 'expo-local-authentication';
 import * as SecureStore from 'expo-secure-store';
-import { AppState } from 'react-native';
 import { SupabaseSync } from '../supabaseSync_new';
 
-// Minimal, additive auth store with numeric-only PIN, attempt lock, session timeout, and admin elevation.
+// Numeric-only PIN auth with an in-memory session and admin elevation.
 // No changes to existing business logic. Can be toggled or extended later.
 
 export type Role = 'admin' | 'user';
@@ -37,11 +35,6 @@ const MEMORY: Session = {
   deviceId: '',
 };
 
-const SESSION_TIMEOUT_MIN = 20; // minutes of inactivity
-const MAX_FAILS = 3;
-
-let lastActivity = Date.now();
-let appStateSub: (() => void) | null = null;
 let initializationPromise: Promise<void> | null = null;
 let adminPinWritePromise: Promise<void> | null = null;
 let activePin: string | null = null;
@@ -71,15 +64,6 @@ async function ensureInitialized(): Promise<void> {
   if (!initializationPromise) {
     initializationPromise = (async () => {
       await ensureDeviceId();
-      if (!appStateSub) {
-        const handler = async (state: string) => {
-          if (state !== 'active' && MEMORY.role) {
-            MEMORY.expiresAt = Date.now();
-          }
-        };
-        const sub = AppState.addEventListener('change', handler);
-        appStateSub = () => sub.remove();
-      }
     })();
   }
   try {
@@ -127,20 +111,6 @@ async function writeAdminCredential(pin: string, replace: boolean): Promise<void
   }
 }
 
-async function setSessionTimeout(minutes = SESSION_TIMEOUT_MIN) {
-  const ms = minutes * 60 * 1000;
-  MEMORY.expiresAt = Date.now() + ms;
-}
-
-async function isExpired() {
-  return MEMORY.expiresAt !== null && Date.now() > MEMORY.expiresAt;
-}
-
-async function recordActivity() {
-  lastActivity = Date.now();
-  if (MEMORY.role) await setSessionTimeout();
-}
-
 export const authStore = {
   async init() {
     await ensureInitialized();
@@ -155,34 +125,6 @@ export const authStore = {
     await writeAdminCredential(pin, false);
   },
 
-  async resetAdminPin(pin: string): Promise<{ success: boolean; error?: string }> {
-    if (!/^\d{8}$/.test(pin)) return { success: false, error: 'Admin PIN must be 8 digits' };
-    await ensureInitialized();
-    const [hasHardware, isEnrolled] = await Promise.all([
-      LocalAuthentication.hasHardwareAsync(),
-      LocalAuthentication.isEnrolledAsync(),
-    ]);
-    if (!hasHardware || !isEnrolled) {
-      return { success: false, error: 'Set up device biometrics before resetting the admin PIN.' };
-    }
-
-    const result = await LocalAuthentication.authenticateAsync({
-      promptMessage: 'Verify device owner to reset the admin PIN',
-      cancelLabel: 'Cancel',
-      disableDeviceFallback: false,
-    });
-    if (!result.success) {
-      return { success: false, error: 'Device owner verification was not successful.' };
-    }
-
-    await writeAdminCredential(pin, true);
-    MEMORY.locked = false;
-    MEMORY.failCount = 0;
-    return { success: true };
-  },
-
-
-
   getSession(): Session {
     return { ...MEMORY };
   },
@@ -192,15 +134,10 @@ export const authStore = {
       throw new Error('An active PIN-authenticated session is required to sync tickets');
     }
 
-    if (await isExpired()) {
-      await this.lock();
-      throw new Error('The PIN-authenticated session has expired');
-    }
-
     return { code: MEMORY.code, pin: activePin };
   },
 
-  async onActivity() { await recordActivity(); },
+  async onActivity() {},
 
   async isLocked(): Promise<boolean> {
     return MEMORY.locked;
@@ -212,7 +149,7 @@ export const authStore = {
     MEMORY.expiresAt = null;
     MEMORY.adminElevated = false;
     activePin = null;
-    MEMORY.locked = true;
+    MEMORY.locked = false;
   },
 
   // Enhanced PIN authentication with explicit local-first, then Supabase fallback logic
@@ -220,8 +157,7 @@ export const authStore = {
     console.log(`[AuthStore] Starting PIN authentication for user ${code}`);
 
     if (MEMORY.locked) {
-      console.log(`[AuthStore] ❌ Authentication failed: Device is locked`);
-      return { success: false, error: 'Device is locked' };
+      MEMORY.locked = false;
     }
 
     const role: Role | null = code === '001' ? 'admin' : /^(00[2-9]|0[1-9][0-9])$/.test(code) ? 'user' : null;
@@ -410,9 +346,6 @@ export const authStore = {
       MEMORY.failCount = 0;
       MEMORY.locked = false;
       activePin = pin;
-      await setSessionTimeout();
-      await recordActivity();
-
     }
     return result;
   },
@@ -469,23 +402,12 @@ export const authStore = {
     const inputHash = await hashPin(pin, salt);
     if (inputHash !== hash) return this.fail();
     MEMORY.adminElevated = true;
-    await setSessionTimeout();
-    await recordActivity();
     return true;
   },
 
-  async tick() {
-    if (MEMORY.role && await isExpired()) {
-      await this.lock();
-    }
-  },
+  async tick() {},
 
   async fail() {
-    MEMORY.failCount += 1;
-    if (MEMORY.failCount >= MAX_FAILS) {
-      MEMORY.locked = true;
-      await this.lock();
-    }
     return false;
   },
 

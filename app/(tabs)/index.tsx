@@ -898,6 +898,14 @@ const isValidCell = (row: number, col: number) => {
     await AsyncStorage.setItem('runningTotal', '0');
   };
 
+  const clearTableInput = () => {
+    setTable([Array(10).fill(''), Array(10).fill('')]);
+    setSelectedCell({ row: 0, col: 0 });
+    setCurrentInput('');
+    setModifyingTicket(null);
+    setIsPrefillActive(false);
+  };
+
   const isLandscape = orientation === 'landscape';
   const isWideLandscape = orientation === 'landscape' && width > 1000;
 
@@ -942,14 +950,27 @@ const isValidCell = (row: number, col: number) => {
           </TouchableOpacity>
         </View>
       </View>
-      <TouchableOpacity
-        style={styles.clearRunningTotalButton}
-        onPress={clearRunningTotal}
-        accessibilityLabel={`Clear running total, currently ${runningTotal.toFixed(2)} DH`}
-      >
-        <Text style={styles.clearRunningTotalLabel}>Clear Total</Text>
-        <Text style={styles.clearRunningTotalValue}>{runningTotal.toFixed(2)} DH</Text>
-      </TouchableOpacity>
+      <View style={styles.clearActionGroup}>
+        <TouchableOpacity
+          style={styles.clearRunningTotalButton}
+          onPress={clearRunningTotal}
+          accessibilityLabel={`Clear running total, currently ${runningTotal.toFixed(2)} DH`}
+        >
+          <Text style={styles.clearRunningTotalLabel}>Clear Total</Text>
+          <Text style={styles.clearRunningTotalValue}>{runningTotal.toFixed(2)} DH</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[
+            styles.clearTableButton,
+            !table.some(row => row.some(value => value.trim())) && !modifyingTicket && !isPrefillActive && styles.clearTableButtonDisabled,
+          ]}
+          onPress={clearTableInput}
+          disabled={!table.some(row => row.some(value => value.trim())) && !modifyingTicket && !isPrefillActive}
+          accessibilityLabel="Clear entered numbers and prices"
+        >
+          <Text style={styles.clearTableLabel}>Clear{ '\n' }Table</Text>
+        </TouchableOpacity>
+      </View>
     </View>
   );
 
@@ -1298,7 +1319,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     paddingVertical: 4,
-    paddingHorizontal: 4,
+    paddingHorizontal: 3,
     borderRadius: 8,
     backgroundColor: UI_COLORS.danger,
     borderWidth: 1,
@@ -1306,13 +1327,41 @@ const styles = StyleSheet.create({
   },
   clearRunningTotalLabel: {
     color: UI_COLORS.surface,
-    fontSize: 11,
+    fontSize: 9,
     fontWeight: 'bold',
     textAlign: 'center',
   },
   clearRunningTotalValue: {
     color: UI_COLORS.surface,
-    fontSize: 11,
+    fontSize: 9,
+    textAlign: 'center',
+  },
+  clearActionGroup: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    gap: 4,
+  },
+  clearTableButton: {
+    flex: 0.8,
+    minWidth: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingVertical: 4,
+    paddingHorizontal: 2,
+    borderRadius: 8,
+    backgroundColor: UI_COLORS.primary,
+    borderWidth: 1,
+    borderColor: UI_COLORS.primaryDark,
+  },
+  clearTableButtonDisabled: {
+    opacity: 0.5,
+  },
+  clearTableLabel: {
+    color: UI_COLORS.surface,
+    fontSize: 9,
+    fontWeight: 'bold',
     textAlign: 'center',
   },
   codeContainer: {
