@@ -10,8 +10,19 @@ const db = SQLite.openDatabaseSync('tickets.db');
 // Event types for ticket repository
 export type TicketEventType = 'create' | 'update' | 'delete' | 'load';
 
+// Previous location of a ticket before an update (needed to know which
+// date/code distributions were affected — see docs/TICKET_DATA_FLOW.md §2.5.2)
+export interface TicketPreviousLocation {
+  date?: string;
+  code?: string | null;
+}
+
 // Event listener type
-export type TicketEventListener = (eventType: TicketEventType, ticket?: Ticket) => void;
+export type TicketEventListener = (
+  eventType: TicketEventType,
+  ticket?: Ticket,
+  previous?: TicketPreviousLocation,
+) => void;
 
 class TicketRepository {
   private syncQueue: SyncQueue<Ticket>;
@@ -37,11 +48,20 @@ class TicketRepository {
           prices TEXT,
           total TEXT NOT NULL,
           timestamp INTEGER,
-          qr_data TEXT
+          qr_data TEXT,
+          synced INTEGER NOT NULL DEFAULT 0
         );
       `);
+      // Migration for databases created before the synced column existed
+      try {
+        await db.execAsync(`ALTER TABLE tickets ADD COLUMN synced INTEGER NOT NULL DEFAULT 0;`);
+      } catch {
+        // Column already exists
+      }
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_ticket_id ON tickets (ticket_id);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_timestamp ON tickets (timestamp);`);
+      await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_code ON tickets (code);`);
+      await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_date ON tickets (date);`);
       this.isInitialized = true;
       await this.initializeSync();
     } catch (error) {
@@ -74,14 +94,18 @@ class TicketRepository {
   }
 
   /**
-   * Emit an event to all subscribers
+   * Emit an event to all subscribers.
+   * NOTE: 'update' events include `previous` ({ date, code }) so listeners can
+   * tell which date/code distributions the ticket moved away from. Listeners
+   * must not assume previous state is unavailable.
    * @param eventType Type of event
    * @param ticket Optional ticket related to the event
+   * @param previous Optional pre-update location for 'update' events
    */
-  private emitEvent(eventType: TicketEventType, ticket?: Ticket): void {
+  private emitEvent(eventType: TicketEventType, ticket?: Ticket, previous?: TicketPreviousLocation): void {
     this.eventListeners.forEach(listener => {
       try {
-        listener(eventType, ticket);
+        listener(eventType, ticket, previous);
       } catch (error) {
         console.error('Error in ticket event listener:', error);
       }
@@ -192,6 +216,7 @@ class TicketRepository {
             await CloudSync.createTicketInCloud(ticketWithUserCode);
             // If successful, remove from queue
             await this.syncQueue.removeFromQueue(ticket.ticketId, 'create');
+            await this.markTicketSynced(ticket.ticketId);
           } catch (error) {
             console.error('Immediate cloud sync failed, will retry later:', error);
           }
@@ -231,10 +256,10 @@ class TicketRepository {
         code: ticket.code || existingTicket.code || session.code || '' // Preserve existing code, fallback to session
       };
 
-      // Update in SQLite
+      // Update in SQLite (synced = 0 marks it dirty until the cloud push succeeds)
       await db.runAsync(
         `UPDATE tickets SET
-         date = ?, time = ?, user_name = ?, code = ?, phone = ?, numbers = ?, prices = ?, total = ?, timestamp = ?, qr_data = ?
+         date = ?, time = ?, user_name = ?, code = ?, phone = ?, numbers = ?, prices = ?, total = ?, timestamp = ?, qr_data = ?, synced = 0
          WHERE ticket_id = ?`,
         [
           ticketWithUserCode.date,
@@ -251,8 +276,12 @@ class TicketRepository {
         ]
       );
 
-      // Emit update event
-      this.emitEvent('update', ticketWithUserCode);
+      // Emit update event with the ticket's previous location so listeners
+      // know which date/code distributions were affected (spec §2.5.2)
+      this.emitEvent('update', ticketWithUserCode, {
+        date: existingTicket.date,
+        code: existingTicket.code ?? null,
+      });
 
       // Always add to queue for safety
       await this.syncQueue.addToQueue('update', ticket.ticketId, ticketWithUserCode);
@@ -264,6 +293,7 @@ class TicketRepository {
             await CloudSync.updateTicketInCloud(ticketWithUserCode);
             // If successful, remove from queue
             await this.syncQueue.removeFromQueue(ticket.ticketId, 'update');
+            await this.markTicketSynced(ticket.ticketId);
           } catch (error) {
             console.error('Immediate cloud sync failed, will retry later:', error);
           }
@@ -320,6 +350,17 @@ class TicketRepository {
   }
 
   /**
+   * Mark a ticket as acknowledged by the cloud
+   */
+  private async markTicketSynced(ticketId: string): Promise<void> {
+    try {
+      await db.runAsync('UPDATE tickets SET synced = 1 WHERE ticket_id = ?', [ticketId]);
+    } catch (error) {
+      console.error(`Failed to mark ticket ${ticketId} as synced:`, error);
+    }
+  }
+
+  /**
    * Synchronize with cloud
    */
   async syncWithCloud(): Promise<void> {
@@ -333,13 +374,13 @@ class TicketRepository {
         return;
       }
 
+      // Enqueue only local tickets the cloud has never acknowledged.
+      // Tickets already queued keep their pending operation; synced tickets are skipped entirely.
+      const dirtyRows = await db.getAllAsync('SELECT * FROM tickets WHERE synced = 0');
       const queuedOperations = this.syncQueue.getQueue();
-      const localTickets = await this.getAllTickets();
-      for (const ticket of localTickets) {
-        const queuedCreate = queuedOperations.find(
-          operation => operation.id === ticket.ticketId && operation.type === 'create'
-        );
-        if (queuedCreate || !queuedOperations.some(operation => operation.id === ticket.ticketId)) {
+      for (const row of dirtyRows) {
+        const ticket = this.rowToTicket(row);
+        if (!queuedOperations.some(operation => operation.id === ticket.ticketId)) {
           await this.syncQueue.addToQueue('create', ticket.ticketId, ticket);
         }
       }
@@ -347,18 +388,28 @@ class TicketRepository {
       // Update sync status
       await this.updateSyncStatus(false);
 
-      // Process queue
-      const queue = this.syncQueue.getQueue();
-      for (const op of queue) {
-        if (session.role !== 'admin' && op.data?.code !== session.code) {
-          console.warn(
-            `[TicketSync] Leaving ${op.type} operation for ${op.id} queued until its owner signs in`,
-          );
-          continue;
-        }
+      // Single connectivity check per cycle instead of one per operation
+      if (!(await CloudSync.isOnline())) {
+        console.log('[TicketSync] Offline, leaving queue pending');
+        return;
+      }
 
-        try {
-          if (await CloudSync.isOnline()) {
+      // Process queue with bounded concurrency
+      const queue = this.syncQueue.getQueue();
+      const MAX_CONCURRENT_SYNCS = 3;
+      let nextIndex = 0;
+
+      const worker = async () => {
+        while (nextIndex < queue.length) {
+          const op = queue[nextIndex++];
+          if (session.role !== 'admin' && op.data?.code !== session.code) {
+            console.warn(
+              `[TicketSync] Leaving ${op.type} operation for ${op.id} queued until its owner signs in`,
+            );
+            continue;
+          }
+
+          try {
             if (!op.data && op.type !== 'delete') {
               console.error(`Operation ${op.type} for ${op.id} has no data, skipping`);
               await this.syncQueue.removeFromQueue(op.id, op.type);
@@ -376,14 +427,19 @@ class TicketRepository {
                 break;
             }
             await this.syncQueue.removeFromQueue(op.id, op.type);
-          } else {
-            // If offline, stop processing
-            break;
+            if (op.type !== 'delete') {
+              await this.markTicketSynced(op.id);
+            }
+          } catch (error) {
+            console.error(`Failed to sync operation ${op.type} for ${op.id}:`, error);
           }
-        } catch (error) {
-          console.error(`Failed to sync operation ${op.type} for ${op.id}:`, error);
         }
-      }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(MAX_CONCURRENT_SYNCS, queue.length) }, () => worker()),
+      );
+      await this.syncQueue.flushQueue();
 
       // Update sync status
       const isQueueEmpty = this.syncQueue.getQueue().length === 0;
@@ -475,29 +531,10 @@ class TicketRepository {
         filteredCloudTickets = cloudTickets.filter(t => t.code === session.code);
       }
 
-      // Insert or replace cloud tickets in SQLite
-      for (const cloudTicket of filteredCloudTickets) {
-        await db.runAsync(
-          `INSERT OR REPLACE INTO tickets (ticket_id, date, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            cloudTicket.ticketId,
-            cloudTicket.date,
-            cloudTicket.time || '',
-            cloudTicket.userName || '',
-            cloudTicket.code || null,
-            cloudTicket.phone || null,
-            JSON.stringify(cloudTicket.numbers || []),
-            JSON.stringify(cloudTicket.prices || []),
-            cloudTicket.total || '0.00',
-            cloudTicket.timestamp || Date.now(),
-            cloudTicket.qrData || null
-          ]
-        );
-      }
+      // Insert or replace cloud tickets in SQLite (single transaction, synced = 1)
+      const stored = await this.upsertTicketsFromCloud(filteredCloudTickets);
 
-      console.log(`Full sync complete. Synced ${filteredCloudTickets.length} tickets from cloud`);
-      this.emitEvent('load'); // Emit event to refresh UI
+      console.log(`Full sync complete. Synced ${stored} tickets from cloud`);
     } catch (error) {
       console.error('Failed to perform full sync from cloud:', error);
     }
@@ -542,6 +579,57 @@ class TicketRepository {
   }
 
   /**
+   * Bulk-upsert tickets that originated from the cloud.
+   * - Single SQLite transaction, one 'load' event at the end.
+   * - Marked synced = 1 so the sync loop never pushes them back.
+   * - Local tickets with synced = 0 (unsynced edits) are preserved —
+   *   the cloud copy must not clobber a pending local change.
+   */
+  async upsertTicketsFromCloud(tickets: Ticket[]): Promise<number> {
+    if (!this.isInitialized) {
+      throw new Error('TicketRepository not initialized');
+    }
+    if (tickets.length === 0) return 0;
+
+    try {
+      const dirtyRows = await db.getAllAsync('SELECT ticket_id FROM tickets WHERE synced = 0');
+      const dirtyIds = new Set(dirtyRows.map((row: any) => row.ticket_id as string));
+
+      let stored = 0;
+      await db.withTransactionAsync(async () => {
+        for (const ticket of tickets) {
+          if (dirtyIds.has(ticket.ticketId)) continue;
+          await db.runAsync(
+            `INSERT OR REPLACE INTO tickets
+             (ticket_id, date, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, synced)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+            [
+              ticket.ticketId,
+              ticket.date || '',
+              ticket.time || '',
+              ticket.userName || '',
+              ticket.code || null,
+              ticket.phone || null,
+              JSON.stringify(ticket.numbers || []),
+              JSON.stringify(ticket.prices || []),
+              ticket.total || '0.00',
+              ticket.timestamp || Date.now(),
+              ticket.qrData || null,
+            ]
+          );
+          stored++;
+        }
+      });
+
+      this.emitEvent('load');
+      return stored;
+    } catch (error) {
+      console.error('Failed to upsert cloud tickets:', error);
+      throw error;
+    }
+  }
+
+  /**
    * Fetch tickets from Supabase by code and current day, then store them locally
    */
   async fetchAndStoreTicketsByCode(
@@ -573,26 +661,8 @@ class TicketRepository {
         return { fetched: 0, stored: 0 };
       }
 
-      console.log(`[TicketRepository] Fetched ${fetchedTickets.length} tickets, storing locally...`);
-
-      let stored = 0;
-      for (const ticket of fetchedTickets) {
-        try {
-          // Check if ticket already exists locally
-          const existing = await this.getTicketById(ticket.ticketId);
-          if (!existing) {
-            // Store the ticket locally (similar to creating a new ticket)
-            await this.createTicket(ticket);
-            stored++;
-          } else {
-            console.log(`[TicketRepository] Ticket ${ticket.ticketId} already exists locally, skipping`);
-          }
-        } catch (error) {
-          console.error(`[TicketRepository] Error storing ticket ${ticket.ticketId}:`, error);
-        }
-      }
-
-      console.log(`[TicketRepository] Successfully stored ${stored} tickets for code ${code}`);
+      const stored = await this.upsertTicketsFromCloud(fetchedTickets);
+      console.log(`[TicketRepository] Fetched ${fetchedTickets.length} tickets, stored ${stored} locally`);
       return { fetched: fetchedTickets.length, stored };
     } catch (error) {
       console.error(`[TicketRepository] Error fetching and storing tickets for code ${code}:`, error);

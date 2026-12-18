@@ -7,6 +7,8 @@ module.exports = {
   ],
   moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx'],
   collectCoverage: true,
+  // ticketRepository keeps a 5-minute sync setInterval alive; force exit after tests
+  forceExit: true,
   collectCoverageFrom: [
     '**/*.{ts,tsx}',
     '!**/coverage/**',

@@ -24,6 +24,8 @@ export class SyncQueue<T> {
   private isSyncing: boolean = false;
   private queueKey: string;
   private loadPromise: Promise<void>;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly SAVE_DEBOUNCE_MS = 250;
 
   constructor(queueKey: string = 'sync_queue') {
     this.queueKey = queueKey;
@@ -49,9 +51,30 @@ export class SyncQueue<T> {
   }
 
   /**
-   * Save the queue to AsyncStorage
+   * Save the queue to AsyncStorage (debounced — batches rapid successive writes)
    */
-  private async saveQueue(): Promise<void> {
+  private scheduleSave(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+    }
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.persistQueue();
+    }, SyncQueue.SAVE_DEBOUNCE_MS);
+  }
+
+  /**
+   * Persist the queue immediately, bypassing the debounce
+   */
+  async flushQueue(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    await this.persistQueue();
+  }
+
+  private async persistQueue(): Promise<void> {
     try {
       await AsyncStorage.setItem(this.queueKey, JSON.stringify(this.queue));
     } catch (error) {
@@ -71,7 +94,7 @@ export class SyncQueue<T> {
       timestamp: Date.now(),
       data,
     });
-    await this.saveQueue();
+    this.scheduleSave();
     await this.updateSyncStatus(false);
   }
 
@@ -90,7 +113,7 @@ export class SyncQueue<T> {
     this.queue = this.queue.filter(
       (op) => !(op.id === id && op.type === type)
     );
-    await this.saveQueue();
+    this.scheduleSave();
     
     // If queue is empty, update sync status
     if (this.queue.length === 0) {
@@ -104,7 +127,7 @@ export class SyncQueue<T> {
   async clearQueue(): Promise<void> {
     await this.waitUntilLoaded();
     this.queue = [];
-    await this.saveQueue();
+    this.scheduleSave();
     await this.updateSyncStatus(true);
   }
 

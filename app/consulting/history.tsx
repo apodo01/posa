@@ -4,8 +4,8 @@ import { Ticket } from '@/models/Ticket';
 import { router } from 'expo-router';
 import React from 'react';
 import {
+    FlatList,
     RefreshControl,
-    ScrollView,
     StyleSheet,
     Text
 } from 'react-native';
@@ -25,7 +25,17 @@ export default function TicketHistoryScreen() {
 
   return (
     <SafeAreaView style={styles.container} edges={['left', 'right', 'bottom']}>
-      <ScrollView 
+      <FlatList
+        style={styles.list}
+        data={tickets}
+        keyExtractor={item => item.ticketId}
+        renderItem={({ item }) => (
+          <TicketDisplay
+            ticket={item}
+            onModify={handleModifyTicket}
+            onDelete={deleteTicket}
+          />
+        )}
         contentContainerStyle={styles.content}
         refreshControl={
           <RefreshControl
@@ -35,20 +45,8 @@ export default function TicketHistoryScreen() {
             tintColor={AppPalette.primary}
           />
         }
-      >
-        {tickets.length === 0 ? (
-          <Text style={styles.emptyText}>No tickets yet.</Text>
-        ) : (
-          tickets.map((ticket) => (
-            <TicketDisplay
-              key={ticket.ticketId}
-              ticket={ticket}
-              onModify={handleModifyTicket}
-              onDelete={deleteTicket}
-            />
-          ))
-        )}
-      </ScrollView>
+        ListEmptyComponent={<Text style={styles.emptyText}>No tickets yet.</Text>}
+      />
     </SafeAreaView>
   );
 }
@@ -57,6 +55,9 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: AppPalette.background,
+  },
+  list: {
+    flex: 1,
   },
   content: {
     padding: 16,

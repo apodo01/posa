@@ -19,6 +19,39 @@ import { AppPalette } from '@/constants/Colors';
 
 const PRICE_DENOMINATIONS: PriceDenomination[] = [2, 2.5, 3, 3.5, 4, 5, 10, 20, 50];
 
+// Coin-split cache shared across renders: the BFS result depends only on the
+// price, so identical prices reuse the same denomination split.
+const SPLIT_CACHE = new Map<number, number[]>();
+
+// Safely parse a YYYY-MM-DD or YYYY/MM/DD date string in LOCAL time
+const parseLocalYMD = (s: string): Date | null => {
+  if (!s) return null;
+  const m = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})$/);
+  if (!m) return null;
+  const y = parseInt(m[1], 10);
+  const mo = parseInt(m[2], 10);
+  const d = parseInt(m[3], 10);
+  if (!y || !mo || !d) return null;
+  const dt = new Date(y, mo - 1, d);
+  // Validate date components didn't roll over
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return dt;
+};
+
+// Get a reliable Date object for a ticket's day: prefer ticket.date (working day), fallback to timestamp
+const getTicketDateObj = (t: Ticket): Date | null => {
+  if (t.date) {
+    const fromDate = parseLocalYMD(t.date);
+    if (fromDate) return fromDate;
+  }
+  if (t.timestamp != null) {
+    const n = typeof t.timestamp === 'string' ? Number(t.timestamp) : t.timestamp;
+    const fromTs = new Date(n);
+    if (!isNaN(fromTs.getTime())) return fromTs;
+  }
+  return null;
+};
+
 interface Props {
   date?: Date;
 }
@@ -160,6 +193,10 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     () => sessionCode ? tickets.filter(ticket => ticket.code === sessionCode) : [],
     [tickets, sessionCode]
   );
+  const ticketsById = useMemo(
+    () => new Map(userTickets.map(ticket => [ticket.ticketId, ticket])),
+    [userTickets]
+  );
   const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [selectedTicket, setSelectedTicket] = useState<Ticket | null>(null);
   const [modalVisible, setModalVisible] = useState(false);
@@ -168,7 +205,8 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
   const [isExporting, setIsExporting] = useState(false);
   const [winningNumberLoading, setWinningNumberLoading] = useState(true);
   const winningNumberRequest = useRef(0);
-  const [distribution, setDistribution] = useState<DailyPriceDistribution>({
+  // Fallback distribution (empty sheets) used only until tickets finish loading
+  const [initialDistribution] = useState<DailyPriceDistribution>({
     // Use local date components to avoid UTC shifting
     date: [
       date.getFullYear(),
@@ -184,40 +222,11 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     globalTotal: 0,
     totalCount: 0
   });
+  // Last distribution persisted via the price-distribution sync queue (fallback)
+  const [cloudDistribution, setCloudDistribution] = useState<DailyPriceDistribution | null>(null);
 
   const [winningNumber, setWinningNumber] = useState<string | null>(null);
-  const [totalPayout, setTotalPayout] = useState<number>(0);
   
-
-
-  // Safely parse a YYYY-MM-DD or YYYY/MM/DD date string in LOCAL time
-  const parseLocalYMD = (s: string): Date | null => {
-    if (!s) return null;
-    const m = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})$/);
-    if (!m) return null;
-    const y = parseInt(m[1], 10);
-    const mo = parseInt(m[2], 10);
-    const d = parseInt(m[3], 10);
-    if (!y || !mo || !d) return null;
-    const dt = new Date(y, mo - 1, d);
-    // Validate date components didn't roll over
-    if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
-    return dt;
-  };
-
-  // Get a reliable Date object for a ticket's day: prefer ticket.date (working day), fallback to timestamp
-  const getTicketDateObj = (t: Ticket): Date | null => {
-    if (t.date) {
-      const fromDate = parseLocalYMD(t.date);
-      if (fromDate) return fromDate;
-    }
-    if (t.timestamp != null) {
-      const n = typeof t.timestamp === 'string' ? Number(t.timestamp) : t.timestamp;
-      const fromTs = new Date(n);
-      if (!isNaN(fromTs.getTime())) return fromTs;
-    }
-    return null;
-  };
 
 
   const exportToPDF = async () => {
@@ -303,7 +312,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
         ].join('-');
         const cloudData = await fetchPriceDistribution(dateStr);
         if (cloudData) {
-          setDistribution(cloudData);
+          setCloudDistribution(cloudData);
         }
       } catch (error) {
         console.error('Error loading from cloud:', error);
@@ -362,28 +371,22 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     }, [loadWinningNumber, selectedDate])
   );
 
-  // Process tickets and sync to cloud
-  useEffect(() => {
-    if (loading) return;
+  const splitPriceValues = useCallback((originalPrice: number): number[] => {
+    if (SPLIT_CACHE.has(originalPrice)) {
+      return SPLIT_CACHE.get(originalPrice)!;
+    }
 
-    // Helper to break down a price into its constituent denominations
-    const splitPrice = (
-      originalPrice: number,
-      ticket: any,
-      itemNumber: string
-    ): TicketNumber[] => {
-      // Use integer math in 0.5-DH units
-      const targetUnits = Math.round(originalPrice * 2);
-      const denominationsDesc = [...PRICE_DENOMINATIONS].sort((a, b) => b - a);
-      let coins = denominationsDesc.map((d) => ({ unit: Math.round(d * 2), value: d }));
-      // Parity rule: if total is integer DH (even units), avoid 0.5 coins (odd units)
-      if (targetUnits % 2 === 0) {
-        coins = coins.filter(c => c.unit % 2 === 0);
-      }
+    // Use integer math in 0.5-DH units
+    const targetUnits = Math.round(originalPrice * 2);
+    const denominationsDesc = [...PRICE_DENOMINATIONS].sort((a, b) => b - a);
+    let coins = denominationsDesc.map((d) => ({ unit: Math.round(d * 2), value: d }));
+    // Parity rule: if total is integer DH (even units), avoid 0.5 coins (odd units)
+    if (targetUnits % 2 === 0) {
+      coins = coins.filter(c => c.unit % 2 === 0);
+    }
 
-      // Edge case
-      if (targetUnits <= 0) return [];
-
+    const values: number[] = [];
+    if (targetUnits > 0) {
       // BFS for minimal number of coins reaching exact target
       const queue: number[] = [0];
       const visited = new Set<number>([0]);
@@ -404,40 +407,35 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
         }
       }
 
-      if (found == null) {
+      if (found != null) {
+        // Reconstruct denomination values, sorted desc to match UI expectations
+        let s = found;
+        while (s > 0) {
+          const p = parent[s]!;
+          values.push(coins[p.coinIdx].value);
+          s = p.prev;
+        }
+        values.sort((a, b) => b - a);
+      } else {
         console.warn('No exact split found for price:', originalPrice);
-        return [];
       }
+    }
 
-      // Reconstruct
-      const out: TicketNumber[] = [];
-      const ts = ticket && ticket.timestamp ? new Date(ticket.timestamp) : new Date();
-      let s = found;
-      while (s > 0) {
-        const p = parent[s]!;
-        const coin = coins[p.coinIdx];
-        out.push({
-          number: itemNumber,
-          ticketId: ticket.ticketId,
-          price: coin.value,
-          timestamp: ts,
-          userId: ticket.code || '',
-          userName: ticket.userName,
-        });
-        s = p.prev;
-      }
+    SPLIT_CACHE.set(originalPrice, values);
+    return values;
+  }, []);
 
-      // Keep output sorted by denomination desc to match UI expectations
-      out.sort((a, b) => b.price - a.price);
-      return out;
-    };
+  // Compute the distribution once per actual data change, not per render
+  const distributionResult = useMemo(() => {
+    if (loading) return null;
+
     // Use LOCAL date string to avoid UTC shifting the day
     const targetDate = [
       selectedDate.getFullYear(),
       String(selectedDate.getMonth() + 1).padStart(2, '0'),
       String(selectedDate.getDate()).padStart(2, '0'),
     ].join('-');
-    
+
     // Create a new distribution for the current date
     const newDistribution: DailyPriceDistribution = {
       date: targetDate,
@@ -470,8 +468,6 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
 
       // Format ticket date as YYYY-MM-DD in local timezone for consistent comparison
       const ticketDate = `${ticketDateObj.getFullYear()}-${String(ticketDateObj.getMonth() + 1).padStart(2, '0')}-${String(ticketDateObj.getDate()).padStart(2, '0')}`;
-      // Debug log for ticket date comparison
-      console.log('Ticket date:', ticketDate, 'Target date:', targetDate, 'Match:', ticketDate === targetDate);
       if (ticketDate !== targetDate) return;
 
       // Handle both modern `items` and legacy `numbers`/`prices` arrays
@@ -506,17 +502,24 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
         };
         payoutTotal += calculateTicketPayout(ticketNumber.number, ticketNumber.price, winningNumber);
 
-        // Split the original item's price into denomination "coins"
-        const splitCoins = splitPrice(item.price, ticket, item.number);
+        // Split the original item's price into denomination values (cached per price)
+        const coinValues = splitPriceValues(item.price);
+        const itemTimestamp = ticket.timestamp ? new Date(ticket.timestamp) : new Date();
 
         // Add each "coin" to the correct denomination sheet
-        splitCoins.forEach(coin => {
-          const sheet = newDistribution.sheets.find((s: PriceSheet) => s.denomination === coin.price);
+        coinValues.forEach(value => {
+          const sheet = newDistribution.sheets.find((s: PriceSheet) => s.denomination === value);
           if (sheet) {
-            sheet.numbers.push(coin);
-            sheet.total += coin.price;
+            sheet.numbers.push({
+              number: item.number,
+              ticketId: ticket.ticketId,
+              price: value,
+              timestamp: itemTimestamp,
+              userId: ticket.code || '',
+              userName: ticket.userName,
+            });
+            sheet.total += value;
             sheet.count++;
-
           }
         });
       });
@@ -530,46 +533,45 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     newDistribution.globalTotal = globalTotal;
     newDistribution.totalCount = totalOriginalItems;
 
-    setDistribution(newDistribution);
-    console.log('Final Total Payout:', payoutTotal);
-    setTotalPayout(payoutTotal);
+    return { distribution: newDistribution, totalPayout: payoutTotal };
+  }, [userTickets, loading, selectedDate, winningNumber, splitPriceValues]);
 
-    // Sync to cloud
-    const syncToCloud = async () => {
-      try {
-        await savePriceDistributionToCloud(newDistribution);
-        setCloudSyncError(null);
-      } catch (error) {
-        console.error('Error syncing to cloud:', error);
-        setCloudSyncError('Failed to sync with cloud');
-      }
-    };
+  // Derived display values: computed distribution wins; cloud-cached or empty
+  // distribution is only a fallback while tickets are still loading.
+  const distribution = distributionResult?.distribution ?? cloudDistribution ?? initialDistribution;
+  const totalPayout = distributionResult?.totalPayout ?? 0;
 
-    syncToCloud();
-  }, [userTickets, loading, selectedDate, winningNumber]);
+  // Persist the computed distribution (cloud write debounced)
+  useEffect(() => {
+    if (!distributionResult) return;
+
+    const timer = setTimeout(() => {
+      savePriceDistributionToCloud(distributionResult.distribution)
+        .then(() => setCloudSyncError(null))
+        .catch((error) => {
+          console.error('Error syncing to cloud:', error);
+          setCloudSyncError('Failed to sync with cloud');
+        });
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [distributionResult]);
 
   // AGGREGATE NAME/REFERENCE FOR HEADER ROW
   // Format selected date as YYYY-MM-DD in local timezone for consistent comparison
   const selectedDateString = `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, '0')}-${String(selectedDate.getDate()).padStart(2, '0')}`;
-  
-  // Debug logs for ticket filtering
-  console.log('Filtering tickets for date:', selectedDateString);
-  console.log('Tickets for logged-in code:', sessionCode, userTickets);
-  
-  const ticketsForDate = userTickets.filter(ticket => {
-    const ticketDateObj = getTicketDateObj(ticket);
-    if (!ticketDateObj) return false;
 
-    // Format ticket date as YYYY-MM-DD in local timezone for consistent comparison
-    const ticketDateString = `${ticketDateObj.getFullYear()}-${String(ticketDateObj.getMonth() + 1).padStart(2, '0')}-${String(ticketDateObj.getDate()).padStart(2, '0')}`;
-    
-    // Debug log for each ticket comparison
-    console.log('Ticket ID:', ticket.ticketId, 'Ticket date:', ticketDateString, 'Selected date:', selectedDateString, 'Match:', ticketDateString === selectedDateString);
-    
-    return ticketDateString === selectedDateString;
-  });
-  
-  console.log('Filtered tickets count:', ticketsForDate.length);
+  const ticketsForDate = useMemo(
+    () => userTickets.filter(ticket => {
+      const ticketDateObj = getTicketDateObj(ticket);
+      if (!ticketDateObj) return false;
+
+      // Format ticket date as YYYY-MM-DD in local timezone for consistent comparison
+      const ticketDateString = `${ticketDateObj.getFullYear()}-${String(ticketDateObj.getMonth() + 1).padStart(2, '0')}-${String(ticketDateObj.getDate()).padStart(2, '0')}`;
+      return ticketDateString === selectedDateString;
+    }),
+    [userTickets, selectedDateString]
+  );
+
   const allNames = Array.from(new Set(ticketsForDate.map(t => t.userName).filter(Boolean)));
   const allCodes = Array.from(new Set(ticketsForDate.map(t => t.code).filter(Boolean)));
   const displayName = allNames.length === 1 ? allNames[0] : (allNames.length > 1 ? 'Multiple' : '');
@@ -616,12 +618,11 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
             value={selectedDate}
             mode="date"
             display="calendar"
-            onChange={(event, date) => {
+            onValueChange={(_event, date) => {
               setShowDatePicker(false);
-              if (event.type === 'set' && date) {
-                setSelectedDate(date);
-              }
+              setSelectedDate(date);
             }}
+            onDismiss={() => setShowDatePicker(false)}
           />
         )}
         {cloudSyncError && (
@@ -689,7 +690,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
                       >
                         <View style={styles.itemsContainer}>
                           {columnNumbers.map((number, itemIndex) => {
-                            const ticket = userTickets.find(t => t.ticketId === number.ticketId);
+                            const ticket = ticketsById.get(number.ticketId);
                             const winType = getTicketWinType(number.number, winningNumber);
                             const itemStyle = [
                               styles.itemContainer,

@@ -82,12 +82,11 @@ export default function OtherSettingsScreen() {
             value={selectedDate}
             mode="date"
             display="calendar"
-            onChange={(event, date) => {
+            onValueChange={(_event, date) => {
               setShowDatePicker(false);
-              if (event.type === 'set' && date) {
-                setSelectedDate(date);
-              }
+              setSelectedDate(date);
             }}
+            onDismiss={() => setShowDatePicker(false)}
           />
         )}
         <TouchableOpacity
