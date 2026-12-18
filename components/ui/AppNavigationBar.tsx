@@ -12,7 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppPalette } from '@/constants/Colors';
 
 const destinations = [
-  { label: 'Home', icon: 'home-outline' as const, path: '/' },
+  { label: 'Home', icon: 'home-outline' as const, path: '/(tabs)' },
   { label: 'Consulting', icon: 'people-outline' as const, path: '/(tabs)/consulting' },
   { label: 'Rn', icon: 'paper-plane-outline' as const, path: '/(tabs)/rn' },
   { label: 'Settings', icon: 'settings-outline' as const, path: '/(tabs)/settings' },

@@ -10,12 +10,26 @@ import { CloudSync, type AgendaRealtimeChange } from './cloudSync';
 const STORAGE_KEY = 'ra9m_rabee7_numbers';
 const REMOTE_SNAPSHOT_KEY = 'ra9m_rabee7_remote_snapshot_';
 const DIRTY_MONTH_KEY = 'ra9m_rabee7_dirty_month_';
+const CLOUD_TIMEOUT_MS = 10000;
+
+// Network calls in this service have no built-in timeout; on a flaky
+// connection they can hang forever and leave callers (agenda screen,
+// daily-list winning number) stuck in a loading state.
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Agenda cloud request timed out')), ms)
+    ),
+  ]);
+}
 
 class Ra9mRabee7Service {
   private static instance: Ra9mRabee7Service;
   private cache: { [key: string]: MonthlyAgenda } = {};
   private revisions = new Map<string, number>();
   private writeQueues = new Map<string, Promise<void>>();
+  private revalidating = new Set<string>();
 
   private constructor() {}
 
@@ -96,11 +110,16 @@ class Ra9mRabee7Service {
     const key = this.getMonthKey(month, year);
     const startingRevision = this.getRevision(key);
     let agenda: MonthlyAgenda;
+    let localLoaded = true;
     try {
       agenda = await this.loadLocalAgenda(key, month, year);
     } catch (error) {
       console.error('Error loading monthly agenda:', error);
       agenda = createEmptyMonthlyAgenda(month, year);
+      localLoaded = false;
+    }
+    if (!Array.isArray(agenda.numbers)) {
+      agenda = { ...agenda, numbers: [] };
     }
 
     const [hasRemoteSnapshot, hasLocalChanges] = await Promise.all([
@@ -111,18 +130,45 @@ class Ra9mRabee7Service {
       return agenda;
     }
 
-    if (!(await CloudSync.isOnline())) {
-      this.cache[key] = agenda;
+    if (options.forceRefresh) {
+      return this.revalidateAgendaWithCloud(key, month, year, agenda, startingRevision, localLoaded);
+    }
+
+    // Local-first: return the local agenda immediately and revalidate
+    // against the cloud in the background. Realtime changes and the next
+    // fetch pick up anything the merge brings in.
+    if (!this.revalidating.has(key)) {
+      this.revalidating.add(key);
+      void this.revalidateAgendaWithCloud(key, month, year, agenda, startingRevision, localLoaded)
+        .catch(error => console.warn('[Ra9mRabee7Service] Background agenda revalidation failed:', error))
+        .finally(() => this.revalidating.delete(key));
+    }
+    return agenda;
+  }
+
+  private async revalidateAgendaWithCloud(
+    key: string,
+    month: number,
+    year: number,
+    agenda: MonthlyAgenda,
+    startingRevision: number,
+    localLoaded: boolean,
+  ): Promise<MonthlyAgenda> {
+    const online = await withTimeout(CloudSync.isOnline(), CLOUD_TIMEOUT_MS).catch(() => false);
+    if (!online) {
+      // Only cache agendas that came from storage; never cache the
+      // empty fallback, or corrupt/missing data would shadow real data.
+      if (localLoaded) this.cache[key] = agenda;
       return agenda;
     }
 
     let cloudAgenda: MonthlyAgenda;
     try {
-      cloudAgenda = (await CloudSync.getMonthlyAgenda(month, year)) ||
+      cloudAgenda = (await withTimeout(CloudSync.getMonthlyAgenda(month, year), CLOUD_TIMEOUT_MS)) ||
         createEmptyMonthlyAgenda(month, year);
     } catch (error) {
       console.error('[Ra9mRabee7Service] Failed to fetch monthly agenda from Supabase:', error);
-      this.cache[key] = agenda;
+      if (localLoaded) this.cache[key] = agenda;
       return agenda;
     }
 
@@ -139,7 +185,7 @@ class Ra9mRabee7Service {
     if (this.hasUnsyncedNumbers(baseAgenda, cloudAgenda)) {
       try {
         const saveRevision = this.getRevision(key);
-        const saved = await CloudSync.saveMonthlyAgenda(merged);
+        const saved = await withTimeout(CloudSync.saveMonthlyAgenda(merged), CLOUD_TIMEOUT_MS);
         if (this.getRevision(key) !== saveRevision) {
           await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
           return this.cache[key] ?? merged;
@@ -252,9 +298,9 @@ class Ra9mRabee7Service {
 
   private async syncAgendaToCloud(key: string, agenda: MonthlyAgenda): Promise<void> {
     try {
-      if (await CloudSync.isOnline()) {
+      if (await withTimeout(CloudSync.isOnline(), CLOUD_TIMEOUT_MS).catch(() => false)) {
         const syncRevision = this.getRevision(key);
-        const savedAgenda = await CloudSync.saveMonthlyAgenda(agenda);
+        const savedAgenda = await withTimeout(CloudSync.saveMonthlyAgenda(agenda), CLOUD_TIMEOUT_MS);
         if (this.getRevision(key) !== syncRevision) return;
         await this.storeAgenda(key, savedAgenda);
         await this.markSyncedIfUnchanged(key, syncRevision);

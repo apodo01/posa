@@ -860,9 +860,9 @@ const isValidCell = (row: number, col: number) => {
         if (modifyingTicket) {
           savedTicket = await ticketRepository.updateTicket(ticket);
           setToastMessage('Ticket updated successfully!');
+          setToastVisible(true);
         } else {
           savedTicket = await ticketRepository.createTicket(ticket);
-          setToastMessage('Ticket created successfully!');
         }
 
         // Update running total
@@ -881,7 +881,6 @@ const isValidCell = (row: number, col: number) => {
         setSelectedCell({ row: 0, col: 0 });
         setCurrentInput('');
         setModifyingTicket(null);
-        setToastVisible(true);
 
         // Print the ticket using PDF printing
         setPrintingTicket(savedTicket);
