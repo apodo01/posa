@@ -1,7 +1,7 @@
 import { DateTimeHeader } from '@/components/DateTimeHeader';
 import { Toast } from '@/components/Toast';
 import { useOrientation } from '@/hooks/useOrientation';
-import { createTicketTimestamp, formatTicketDate, Ticket } from '@/models/Ticket';
+import { countTirageDays, countWorkingDaysInRange, createTicketTimestamp, formatDateDMY, formatTicketDate, ticketDateToYMD, Ticket } from '@/models/Ticket';
 import { createEmptyTicketUsers } from '@/models/ticketusers';
 import { authStore } from '@/services/auth/store';
 import { createTicketQrPayload } from '@/services/qrService';
@@ -10,13 +10,51 @@ import { AppPalette } from '@/constants/Colors';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLocalSearchParams } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import DateTimePicker from '@react-native-community/datetimepicker';
+import { Alert, Modal, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Print from 'expo-print';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 
 const UI_COLORS = AppPalette;
+
+// Each entry page is 2 rows (numbers, prices) x 10 columns; all pages
+// belong to the SAME ticket being entered.
+const emptyTable = (): string[][] => [Array(10).fill(''), Array(10).fill('')];
+const MAX_PAGES = 5; // 50 numbers per ticket
+
+// Build paged grids from a flat list of {number, price} entries (10 per page).
+// Empty price cells inherit the LAST non-empty price, matching the autofill
+// applied at print time.
+const buildPagesFromEntries = (entries: { number: string; price: string }[]): string[][][] => {
+  let lastPrice = '';
+  for (const entry of entries) {
+    if (entry.price.trim() !== '') lastPrice = entry.price;
+  }
+  const filled = entries.map(entry => ({
+    number: entry.number,
+    price: entry.price.trim() !== '' || entry.number.trim() === '' ? entry.price : lastPrice,
+  }));
+
+  const result: string[][][] = [];
+  for (let i = 0; i < filled.length; i += 10) {
+    const page = emptyTable();
+    filled.slice(i, i + 10).forEach((entry, j) => {
+      page[0][j] = entry.number;
+      page[1][j] = entry.price;
+    });
+    result.push(page);
+  }
+  return result.length > 0 ? result : [emptyTable()];
+};
+
+// Parse a normalized YYYY-MM-DD string into a local Date (for pickers)
+const ymdToLocalDate = (ymd: string): Date | null => {
+  const [y, m, d] = ymd.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(y, m - 1, d);
+};
 
 export default function HomeScreen() {
   // Get current orientation
@@ -41,16 +79,81 @@ export default function HomeScreen() {
 
 
 
-  // Table state: 2 rows (numbers, prices), 8 columns
-  const [table, setTable] = useState<string[][]>([
-    Array(10).fill(''), // Numbers row
-    Array(10).fill(''), // Prices row
-  ]);
+  // Table state: paginated grids (see module-level helpers above)
+  const [pages, setPages] = useState<string[][][]>(() => [emptyTable()]);
+  const [pageIndex, setPageIndex] = useState(0);
+  const table = pages[pageIndex];
+
+  // Drop-in replacement for setTable: writes only to the visible page,
+  // other pages keep their identity.
+  const setTable = (updater: React.SetStateAction<string[][]>) => {
+    setPages(prev => prev.map((p, i) =>
+      i === pageIndex ? (typeof updater === 'function' ? (updater as (p: string[][]) => string[][])(p) : updater) : p
+    ));
+  };
+
+  const resetEntry = () => {
+    setPages([emptyTable()]);
+    setPageIndex(0);
+    setSelectedCell({ row: 0, col: 0 });
+    setCurrentInput('');
+    setModifyingTicket(null);
+    setIsPrefillActive(false);
+    setLastPriceInput('');
+    setTirageFrom(null);
+    setTirageTo(null);
+  };
+
+  // Restore the tirage range when editing/loading a ticket that has one
+  const applyTicketTirage = (t: Ticket) => {
+    const end = ticketDateToYMD(t.dateTo);
+    if (!end) {
+      setTirageFrom(null);
+      setTirageTo(null);
+      return;
+    }
+    const start = ticketDateToYMD(t.date) ?? end;
+    const fromDate = ymdToLocalDate(start);
+    const toDate = ymdToLocalDate(end);
+    setTirageFrom(fromDate);
+    setTirageTo(toDate);
+  };
+
+  const goToPage = (index: number) => {
+    const next = Math.max(0, Math.min(index, pages.length - 1));
+    if (next === pageIndex) return;
+    setPageIndex(next);
+    setSelectedCell(null);
+    setCurrentInput('');
+  };
+
+  const addPage = () => {
+    if (pages.length >= MAX_PAGES) {
+      setToastMessage(`Maximum of ${MAX_PAGES * 10} numbers per ticket.`);
+      setToastVisible(true);
+      return;
+    }
+    setPages(prev => [...prev, emptyTable()]);
+    setPageIndex(pages.length);
+    setSelectedCell(null);
+    setCurrentInput('');
+  };
+
   const [selectedCell, setSelectedCell] = useState<{ row: number; col: number } | null>(null);
   const [currentInput, setCurrentInput] = useState('');
   const [toastVisible, setToastVisible] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
   const [runningTotal, setRunningTotal] = useState(0);
+  // Most recent price typed this session; empty price cells are autofilled
+  // with it at print time (input order, not column order).
+  const [lastPriceInput, setLastPriceInput] = useState('');
+
+  // Tirage (date-range) state: when both dates are set and to > from, the
+  // saved ticket repeats on every working day in [from, to] (Sundays skipped).
+  const [tirageFrom, setTirageFrom] = useState<Date | null>(null);
+  const [tirageTo, setTirageTo] = useState<Date | null>(null);
+  const [tirageModalVisible, setTirageModalVisible] = useState(false);
+  const [activeDatePicker, setActiveDatePicker] = useState<'from' | 'to' | null>(null);
 
   // Effect to handle printing when printingTicket is set
   useEffect(() => {
@@ -160,7 +263,7 @@ export default function HomeScreen() {
               <body>
                 <div class="ticket-container">
                   <div class="header-row">
-                    <div class="date-bold">${formatTicketDate(printingTicket.date)}, ${printingTicket.time}</div>
+                    <div class="date-bold">${formatTicketDate(printingTicket.date)}${printingTicket.dateTo ? ` → ${formatTicketDate(printingTicket.dateTo)} (${countTirageDays(printingTicket)} jours)` : ''}, ${printingTicket.time}</div>
                     <div class="ticket-id">Ticket ID: ${printingTicket.ticketId}</div>
                   </div>
                   <div class="separator"></div>
@@ -313,7 +416,7 @@ export default function HomeScreen() {
     // Header
     commands += '=============================\n';
     commands += `TICKET: ${ticket.ticketId}\n`;
-    commands += `${formatTicketDate(ticket.date)} ${ticket.time}\n`;
+    commands += `${formatTicketDate(ticket.date)}${ticket.dateTo ? ` → ${formatTicketDate(ticket.dateTo)} (${countTirageDays(ticket)} jours)` : ''} ${ticket.time}\n`;
     commands += '=============================\n';
 
     // Items
@@ -356,16 +459,18 @@ export default function HomeScreen() {
       if (prefillItems) {
         try {
           const parsed = JSON.parse(Array.isArray(prefillItems) ? prefillItems[0] : prefillItems) as Array<{ number: string; price: number }>;
-          const newTable = [Array(10).fill(''), Array(10).fill('')];
-          parsed.slice(0, 10).forEach((it, idx) => {
-            newTable[0][idx] = (it?.number ?? '').toString();
-            const p = Number(it?.price);
-            newTable[1][idx] = isNaN(p) ? '' : p.toString();
-          });
-          setTable(newTable);
+          setPages(buildPagesFromEntries(
+            parsed.map(it => ({
+              number: (it?.number ?? '').toString(),
+              price: isNaN(Number(it?.price)) ? '' : Number(it?.price).toString(),
+            }))
+          ));
+          setPageIndex(0);
           // Ensure we are creating a brand new ticket
           setModifyingTicket(null);
           setIsPrefillActive(true); // Mark prefill as active for cancel button
+          setTirageFrom(null);
+          setTirageTo(null);
           setSelectedCell({ row: 0, col: 0 });
           setCurrentInput('');
           return;
@@ -382,23 +487,19 @@ export default function HomeScreen() {
           const existing = await ticketRepository.getTicketById(id as string);
           if (existing) {
             setModifyingTicket(existing);
-            const newTable = [Array(10).fill(''), Array(10).fill('')];
+            applyTicketTirage(existing);
+            const entries: { number: string; price: string }[] = [];
             if (existing.items && existing.items.length > 0) {
-              existing.items.forEach((item, index) => {
-                if (index < 10) {
-                  newTable[0][index] = item.number;
-                  newTable[1][index] = item.price.toString();
-                }
+              existing.items.forEach(item => {
+                entries.push({ number: item.number, price: item.price.toString() });
               });
             } else {
               (existing.numbers || []).forEach((num, index) => {
-                if (index < 10) newTable[0][index] = num;
-              });
-              (existing.prices || []).forEach((price, index) => {
-                if (index < 10) newTable[1][index] = price;
+                entries.push({ number: num, price: (existing.prices || [])[index] ?? '' });
               });
             }
-            setTable(newTable);
+            setPages(buildPagesFromEntries(entries));
+            setPageIndex(0);
             setSelectedCell({ row: 0, col: 0 });
             setCurrentInput('');
             return;
@@ -413,23 +514,19 @@ export default function HomeScreen() {
         try {
           const ticketData: Ticket = JSON.parse(Array.isArray(ticket) ? ticket[0] : ticket);
           setModifyingTicket(ticketData);
-          const newTable = [Array(10).fill(''), Array(10).fill('')];
+          applyTicketTirage(ticketData);
+          const entries: { number: string; price: string }[] = [];
           if (ticketData.items && ticketData.items.length > 0) {
-            ticketData.items.forEach((item, index) => {
-              if (index < 10) {
-                newTable[0][index] = item.number;
-                newTable[1][index] = item.price.toString();
-              }
+            ticketData.items.forEach(item => {
+              entries.push({ number: item.number, price: item.price.toString() });
             });
           } else {
             (ticketData.numbers || []).forEach((num, index) => {
-              if (index < 10) newTable[0][index] = num;
-            });
-            (ticketData.prices || []).forEach((price, index) => {
-              if (index < 10) newTable[1][index] = price;
+              entries.push({ number: num, price: (ticketData.prices || [])[index] ?? '' });
             });
           }
-          setTable(newTable);
+          setPages(buildPagesFromEntries(entries));
+          setPageIndex(0);
         } catch (error) {
           console.error('Error parsing ticket data:', error);
         }
@@ -585,28 +682,36 @@ export default function HomeScreen() {
       newTable[selectedCell.row][selectedCell.col] = newInput;
       return newTable;
     });
+
+    // Remember the last price actually typed (input order) for autofill
+    if (selectedCell.row === 1 && /^\d+(\.\d)?$/.test(newInput)) {
+      setLastPriceInput(newInput);
+    }
   };
 
   const liveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 useEffect(() => {
   if (liveDebounceRef.current) clearTimeout(liveDebounceRef.current);
-  const snapshot = table.map(r => [...r]);
+  const snapshot = pages.map(page => page.map(r => [...r]));
 
   liveDebounceRef.current = setTimeout(() => {
     try {
-      const items = snapshot[0].map((num, idx) => {
-        const number = String(num ?? '').trim();
-        const rawPrice = snapshot[1][idx];
-        const price = parseFloat((rawPrice || '').toString());
-        const numberValid = /^(\d){3}$/.test(number);
-        const priceValid = !isNaN(price) && price > 0;
+      // Flatten all pages into one item list (pages are one ticket)
+      const items = snapshot.flatMap(page =>
+        page[0].map((num, idx) => {
+          const number = String(num ?? '').trim();
+          const rawPrice = page[1][idx];
+          const price = parseFloat((rawPrice || '').toString());
+          const numberValid = /^(\d){3}$/.test(number);
+          const priceValid = !isNaN(price) && price > 0;
 
-        return {
-          number,
-          price: priceValid ? price : NaN, // keep placeholder
-          isComplete: numberValid && priceValid,
-        };
-      });
+          return {
+            number,
+            price: priceValid ? price : NaN, // keep placeholder
+            isComplete: numberValid && priceValid,
+          };
+        })
+      );
 
       broadcastService.publish({
         type: 'liveInput',
@@ -619,7 +724,7 @@ useEffect(() => {
   return () => {
     if (liveDebounceRef.current) clearTimeout(liveDebounceRef.current);
   };
-}, [table]);
+}, [pages]);
 
 
 
@@ -628,12 +733,16 @@ useEffect(() => {
     if (selectedCell) {
       const newInput = currentInput.slice(0, -1);
       setCurrentInput(newInput);
-      
+
       setTable(prev => {
         const newTable = prev.map(arr => [...arr]);
         newTable[selectedCell.row][selectedCell.col] = newInput;
         return newTable;
       });
+
+      if (selectedCell.row === 1 && newInput !== '' && /^\d+(\.\d)?$/.test(newInput)) {
+        setLastPriceInput(newInput);
+      }
     }
   };
 
@@ -694,24 +803,39 @@ useEffect(() => {
     );
   };
 
-  // Calculate total of price row - only count prices that have corresponding numbers
+  // Calculate total of price rows across ALL pages - only count prices
+  // that have corresponding numbers
   const calculateTotal = () => {
-    return table[1].reduce((sum, price, index) => {
-      // Only include price in total if both number and price are filled
-      if (table[0][index].trim() !== '' && price.trim() !== '') {
-        return sum + parseFloat(price || '0');
-      }
-      return sum;
+    return pages.reduce((total, page) => {
+      return total + page[1].reduce((sum, price, index) => {
+        if (page[0][index].trim() !== '' && price.trim() !== '') {
+          return sum + parseFloat(price || '0');
+        }
+        return sum;
+      }, 0);
     }, 0).toFixed(2);
   };
 
- 
 
-  // Check if the form has valid input - both number and price must be filled, and number must be exactly 3 digits
+
+  // Total shown on screen / used for display: per-day amount, multiplied by
+  // playable days when a tirage range is set (matches saved ticket.total)
+  const displayTicketTotal = () => {
+    const base = parseFloat(calculateTotal()) || 0;
+    if (tirageFrom && tirageTo && tirageTo > tirageFrom) {
+      const days = countWorkingDaysInRange(formatDateDMY(tirageFrom), formatDateDMY(tirageTo));
+      return (base * days).toFixed(2);
+    }
+    return base.toFixed(2);
+  };
+
+  // Check if the form has valid input - both number and price must be filled,
+  // and number must be exactly 3 digits (across all pages)
   const hasValidInput = () => {
-  // Check if at least one row has both number and price filled, and number is exactly 3 digits
-  return table[0].some((num, index) =>
-    num.trim() !== '' && /^\d{3}$/.test(num.trim()) && table[1][index].trim() !== ''
+  return pages.some(page =>
+    page[0].some((num, index) =>
+      num.trim() !== '' && /^\d{3}$/.test(num.trim()) && page[1][index].trim() !== ''
+    )
   );
 };
 const isValidCell = (row: number, col: number) => {
@@ -735,45 +859,72 @@ const isValidCell = (row: number, col: number) => {
   // Print (store ticket) handler
   const handlePrint = async () => {
     if (hasValidInput()) {
-      const tableWithAutofill = table.map(r => [...r]);
-      let lastPrice = '';
-
-      // Find the last non-empty price in the entire table
-      for (let i = tableWithAutofill[1].length - 1; i >= 0; i--) {
-        if (tableWithAutofill[1][i] && tableWithAutofill[1][i].trim() !== '') {
-          lastPrice = tableWithAutofill[1][i];
-          break;
+      // Tirage range: same numbers every working day in [from, to]
+      let tirageStart: Date | null = null;
+      let tirageEnd: Date | null = null;
+      if (tirageFrom && tirageTo && tirageTo > tirageFrom) {
+        tirageStart = new Date(tirageFrom);
+        tirageEnd = new Date(tirageTo);
+        // Sundays have no ticketing day; roll a Sunday start to Monday
+        if (tirageStart.getDay() === 0) {
+          tirageStart.setDate(tirageStart.getDate() + 1);
+        }
+        if (tirageStart > tirageEnd) {
+          setToastMessage('Invalid tirage date range.');
+          setToastVisible(true);
+          return;
         }
       }
 
+      const pagesWithAutofill = pages.map(page => page.map(r => [...r]));
       let didAutofill = false;
-      // If a price was found, autofill empty price cells that have a number
+
+      // Autofill empty price cells (that have a number) with the last price
+      // actually typed this session; fall back to the last price found in
+      // column order for tickets loaded via prefill.
+      let lastPrice = lastPriceInput;
+      if (!lastPrice) {
+        for (const page of pagesWithAutofill) {
+          for (let i = page[1].length - 1; i >= 0; i--) {
+            if (page[1][i] && page[1][i].trim() !== '') {
+              lastPrice = page[1][i];
+              break;
+            }
+          }
+          if (lastPrice) break;
+        }
+      }
+
       if (lastPrice) {
-        for (let i = 0; i < tableWithAutofill[0].length; i++) {
-          const hasNumber = tableWithAutofill[0][i] && tableWithAutofill[0][i].trim() !== '';
-          const hasPrice = tableWithAutofill[1][i] && tableWithAutofill[1][i].trim() !== '';
-          if (hasNumber && !hasPrice) {
-            tableWithAutofill[1][i] = lastPrice;
-            didAutofill = true;
+        for (const page of pagesWithAutofill) {
+          for (let i = 0; i < page[0].length; i++) {
+            const hasNumber = page[0][i] && page[0][i].trim() !== '';
+            const hasPrice = page[1][i] && page[1][i].trim() !== '';
+            if (hasNumber && !hasPrice) {
+              page[1][i] = lastPrice;
+              didAutofill = true;
+            }
           }
         }
       }
-      
+
       // If we autofilled, update the UI state to reflect the changes
       if (didAutofill) {
-        setTable(tableWithAutofill);
+        setPages(pagesWithAutofill);
       }
 
       const now = new Date();
 
-      // Use the potentially autofilled table for ticket creation
-      // Create items array from table data, preserving the original order
+      // Use the potentially autofilled pages for ticket creation
+      // Create items array from all pages, preserving the original order
       const items: {number: string, price: number}[] = [];
-      for (let i = 0; i < tableWithAutofill[0].length; i++) {
-        const number = tableWithAutofill[0][i] || '';
-        const price = parseFloat(tableWithAutofill[1][i] || '0');
-        if (number.trim() !== '' || price > 0) {
-          items.push({ number, price });
+      for (const page of pagesWithAutofill) {
+        for (let i = 0; i < page[0].length; i++) {
+          const number = page[0][i] || '';
+          const price = parseFloat(page[1][i] || '0');
+          if (number.trim() !== '' || price > 0) {
+            items.push({ number, price });
+          }
         }
       }
 
@@ -785,8 +936,14 @@ const isValidCell = (row: number, col: number) => {
       }
       const ticketId = modifyingTicket ? modifyingTicket.ticketId : String(ticketTimestamp);
 
-      // Calculate total from items array to ensure consistency
-      const total = items.reduce((sum, item) => sum + item.price, 0).toFixed(2);
+      // Calculate total from items array to ensure consistency.
+      // Tirage tickets charge the per-day amount for every playable day
+      // (Sundays excluded), so the ticket total is the exact range total.
+      const perDayTotal = items.reduce((sum, item) => sum + item.price, 0);
+      const playableDays = tirageStart && tirageEnd
+        ? countWorkingDaysInRange(formatDateDMY(tirageStart), formatDateDMY(tirageEnd))
+        : 1;
+      const total = (perDayTotal * playableDays).toFixed(2);
 
         // Check if total is 100 DH or more
     const totalAmount = parseFloat(total);
@@ -829,17 +986,11 @@ const isValidCell = (row: number, col: number) => {
         }
       } catch {}
 
-      // Helper to get local date string YYYY-MM-DD from a Date object
-      const getLocalDateString = (date: Date): string => {
-        const year = date.getFullYear();
-        const month = (date.getMonth() + 1).toString().padStart(2, '0');
-        const day = date.getDate().toString().padStart(2, '0');
-        return `${year}-${month}-${day}`;
-      };
-
       const ticket: Ticket = {
         ticketId: ticketId,
-        date: getLocalDateString(ticketDate), // Use current date for ticket creation
+        // DD/MM/YYYY everywhere; tirage tickets also carry dateTo (range end)
+        date: tirageStart ? formatDateDMY(tirageStart) : formatDateDMY(ticketDate),
+        dateTo: tirageEnd ? formatDateDMY(tirageEnd) : undefined,
         time: ticketDate.toLocaleTimeString(),
         // Items array is the source of truth, numbers and prices are kept for backward compatibility
         items: items,
@@ -877,10 +1028,7 @@ const isValidCell = (row: number, col: number) => {
           // Silent fail; do not affect existing behavior
           console.warn('Failed to store QR payload', e);
         }
-        setTable([Array(10).fill(''), Array(10).fill('')]);
-        setSelectedCell({ row: 0, col: 0 });
-        setCurrentInput('');
-        setModifyingTicket(null);
+        resetEntry();
 
         // Print the ticket using PDF printing
         setPrintingTicket(savedTicket);
@@ -898,33 +1046,127 @@ const isValidCell = (row: number, col: number) => {
   };
 
   const clearTableInput = () => {
-    setTable([Array(10).fill(''), Array(10).fill('')]);
-    setSelectedCell({ row: 0, col: 0 });
-    setCurrentInput('');
-    setModifyingTicket(null);
-    setIsPrefillActive(false);
+    resetEntry();
   };
 
   const isLandscape = orientation === 'landscape';
   const isWideLandscape = orientation === 'landscape' && width > 1000;
+
+  // Page navigation row shown above the table header: ‹ prev, + add, › next.
+  // Lives outside the grid cells so it can't deform them.
+  const renderPageNav = () => (
+    <View style={[styles.pageNavRow, isWideLandscape && styles.pageNavRowWide]}>
+      <View style={styles.pageNavControls}>
+        <TouchableOpacity
+          style={[styles.pageNavButton, isWideLandscape && styles.pageNavButtonWide, pageIndex === 0 && styles.pageNavButtonDisabled]}
+          onPress={() => goToPage(pageIndex - 1)}
+          disabled={pageIndex === 0}
+          accessibilityLabel="Previous page"
+        >
+          <Text style={[styles.pageNavButtonText, isWideLandscape && styles.pageNavButtonTextWide, pageIndex === 0 && styles.pageNavButtonTextDisabled]}>‹</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.pageNavButton, styles.pageNavAddButton, isWideLandscape && styles.pageNavButtonWide]}
+          onPress={addPage}
+          accessibilityLabel="Add page"
+        >
+          <Text style={[styles.pageNavButtonText, styles.pageNavAddText, isWideLandscape && styles.pageNavButtonTextWide]}>+</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.pageNavButton, isWideLandscape && styles.pageNavButtonWide, pageIndex >= pages.length - 1 && styles.pageNavButtonDisabled]}
+          onPress={() => goToPage(pageIndex + 1)}
+          disabled={pageIndex >= pages.length - 1}
+          accessibilityLabel="Next page"
+        >
+          <Text style={[styles.pageNavButtonText, isWideLandscape && styles.pageNavButtonTextWide, pageIndex >= pages.length - 1 && styles.pageNavButtonTextDisabled]}>›</Text>
+        </TouchableOpacity>
+        <Text style={[styles.pageNavLabel, isWideLandscape && styles.pageNavLabelWide]}>{pageIndex + 1}/{pages.length}</Text>
+      </View>
+      {/* Right side: tirage (date-range) tickets */}
+      <TouchableOpacity
+        style={[styles.tirageButton, (tirageFrom || tirageTo) && styles.tirageButtonActive, isWideLandscape && styles.tirageButtonWide]}
+        onPress={() => setTirageModalVisible(true)}
+        accessibilityLabel="Tirage date range"
+      >
+        <Text style={[styles.tirageButtonText, isWideLandscape && styles.tirageButtonTextWide, (tirageFrom || tirageTo) && styles.tirageButtonTextActive]}>
+          Tirage{tirageFrom && tirageTo ? ` ${formatDateDMY(tirageFrom)}→${formatDateDMY(tirageTo)}` : ''}
+        </Text>
+      </TouchableOpacity>
+    </View>
+  );
+
+  // Tirage modal: pick the from/to dates for a repeating ticket
+  const renderTirageModal = () => (
+    <Modal visible={tirageModalVisible} transparent animationType="fade" onRequestClose={() => setTirageModalVisible(false)}>
+      <View style={styles.tirageOverlay}>
+        <View style={styles.tirageCard}>
+          <Text style={styles.tirageTitle}>Tirage</Text>
+          <Text style={styles.tirageHint}>Same numbers every working day — Sundays skipped</Text>
+
+          <View style={styles.tirageFields}>
+            <TouchableOpacity style={styles.tirageField} onPress={() => setActiveDatePicker('from')}>
+              <Text style={styles.tirageFieldLabel}>From</Text>
+              <Text style={styles.tirageFieldValue}>{tirageFrom ? formatDateDMY(tirageFrom) : 'Tap to pick'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.tirageField} onPress={() => setActiveDatePicker('to')}>
+              <Text style={styles.tirageFieldLabel}>To</Text>
+              <Text style={styles.tirageFieldValue}>{tirageTo ? formatDateDMY(tirageTo) : 'Tap to pick'}</Text>
+            </TouchableOpacity>
+          </View>
+
+          {tirageFrom && tirageTo && tirageTo < tirageFrom && (
+            <Text style={styles.tirageError}>End date must be after start date</Text>
+          )}
+
+          {activeDatePicker && (
+            <DateTimePicker
+              value={(activeDatePicker === 'from' ? tirageFrom : tirageTo) ?? new Date()}
+              mode="date"
+              display="default"
+              onValueChange={(_event, selectedDate) => {
+                if (selectedDate) {
+                  if (activeDatePicker === 'from') setTirageFrom(selectedDate);
+                  else setTirageTo(selectedDate);
+                }
+                setActiveDatePicker(null);
+              }}
+              onDismiss={() => setActiveDatePicker(null)}
+            />
+          )}
+
+          <View style={styles.tirageActions}>
+            <TouchableOpacity
+              style={styles.tirageActionButton}
+              onPress={() => { setTirageFrom(null); setTirageTo(null); }}
+            >
+              <Text style={styles.tirageActionText}>Clear</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.tirageActionButton, styles.tirageDoneButton]}
+              onPress={() => setTirageModalVisible(false)}
+            >
+              <Text style={[styles.tirageActionText, styles.tirageDoneText]}>Done</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
 
   const renderTotalActionRow = () => (
     <View style={[styles.totalActionsRow, isLandscape && styles.landscapeTotalActionsRow]}>
       <View style={styles.totalPrintZone}>
         <View style={styles.totalSummary}>
           <Text style={styles.compactTotalLabel}>Total</Text>
-          <Text style={styles.compactTotalValue}>{calculateTotal()} DH</Text>
+          <Text style={styles.compactTotalValue}>{displayTicketTotal()} DH</Text>
         </View>
         <View style={styles.ticketActionButtons}>
           {(modifyingTicket || isPrefillActive) && (
             <TouchableOpacity
               style={[styles.printButton, styles.compactActionButton, styles.cancelButton]}
               onPress={() => {
-                setModifyingTicket(null);
-                setTable([Array(10).fill(''), Array(10).fill('')]);
+                resetEntry();
                 setSelectedCell(null);
-                setCurrentInput('');
-                setIsPrefillActive(false);
               }}
             >
               <Text style={[styles.printButtonText, styles.compactActionText]}>Cancel</Text>
@@ -961,10 +1203,10 @@ const isValidCell = (row: number, col: number) => {
         <TouchableOpacity
           style={[
             styles.clearTableButton,
-            !table.some(row => row.some(value => value.trim())) && !modifyingTicket && !isPrefillActive && styles.clearTableButtonDisabled,
+            !pages.some(page => page.some(row => row.some(value => value.trim()))) && !modifyingTicket && !isPrefillActive && styles.clearTableButtonDisabled,
           ]}
           onPress={clearTableInput}
-          disabled={!table.some(row => row.some(value => value.trim())) && !modifyingTicket && !isPrefillActive}
+          disabled={!pages.some(page => page.some(row => row.some(value => value.trim()))) && !modifyingTicket && !isPrefillActive}
           accessibilityLabel="Clear entered numbers and prices"
         >
           <Text style={styles.clearTableLabel}>Clear{ '\n' }Table</Text>
@@ -987,6 +1229,7 @@ const isValidCell = (row: number, col: number) => {
           <View style={styles.displayContainer}>
             {/* Table */}
             <View style={styles.tableSheet}>
+              {renderPageNav()}
               <View style={styles.tableRowSheet}>
                 <Text style={styles.tableHeaderCell}>#</Text>
                 <Text style={styles.tableHeaderCell}>Number</Text>
@@ -1072,6 +1315,7 @@ const isValidCell = (row: number, col: number) => {
                 <DateTimeHeader compact />
               </View>
               <View style={[styles.tableSheet, styles.tableSheetLandscape, styles.tableSheetFillRight, isWideLandscape && styles.tableSheetWideLandscape]}>
+                {renderPageNav()}
                 <View style={styles.tableRowSheet}>
                   <Text style={[styles.tableHeaderCell, isWideLandscape && styles.tableHeaderCellWide]}>#</Text>
                   <Text style={[styles.tableHeaderCell, isWideLandscape && styles.tableHeaderCellWide]}>Number</Text>
@@ -1150,6 +1394,9 @@ const isValidCell = (row: number, col: number) => {
           <Text>Ticket Preview</Text>
         </View>
       )}
+
+      {/* Tirage date-range modal */}
+      {renderTirageModal()}
 
       {/* Toast for notifications */}
       <Toast
@@ -1472,6 +1719,182 @@ const styles = StyleSheet.create({
     flex: 1, // Make rows expand to fill available vertical space
     borderBottomWidth: 1,
     borderColor: UI_COLORS.borderLight,
+  },
+  pageNavRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingVertical: 4,
+    paddingHorizontal: 6,
+    borderBottomWidth: 1,
+    borderColor: UI_COLORS.borderLight,
+    backgroundColor: UI_COLORS.primaryLight,
+  },
+  pageNavControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  pageNavSpacer: {
+    flex: 1,
+  },
+  tirageButton: {
+    borderRadius: 7,
+    borderWidth: 1,
+    borderColor: AppPalette.primarySelected,
+    backgroundColor: AppPalette.surface,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  tirageButtonWide: {
+    borderRadius: 9,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  tirageButtonActive: {
+    backgroundColor: AppPalette.primaryLight,
+    borderColor: AppPalette.primary,
+  },
+  tirageButtonText: {
+    fontSize: 12,
+    fontWeight: 'bold',
+    color: AppPalette.primary,
+  },
+  tirageButtonTextWide: {
+    fontSize: 15,
+  },
+  tirageButtonTextActive: {
+    color: AppPalette.primaryDark,
+  },
+  tirageOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.4)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+  },
+  tirageCard: {
+    backgroundColor: AppPalette.surface,
+    borderRadius: 12,
+    padding: 20,
+    width: '100%',
+    maxWidth: 360,
+  },
+  tirageTitle: {
+    fontSize: 18,
+    fontWeight: 'bold',
+    color: AppPalette.primary,
+    marginBottom: 4,
+  },
+  tirageHint: {
+    fontSize: 12,
+    color: AppPalette.mutedText,
+    marginBottom: 16,
+  },
+  tirageFields: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  tirageField: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: 8,
+    padding: 12,
+  },
+  tirageFieldLabel: {
+    fontSize: 11,
+    color: AppPalette.mutedText,
+    marginBottom: 4,
+  },
+  tirageFieldValue: {
+    fontSize: 15,
+    fontWeight: 'bold',
+    color: AppPalette.text,
+  },
+  tirageError: {
+    fontSize: 12,
+    color: '#d32f2f',
+    marginTop: 10,
+  },
+  tirageActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 10,
+    marginTop: 18,
+  },
+  tirageActionButton: {
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+  },
+  tirageDoneButton: {
+    backgroundColor: AppPalette.primary,
+    borderColor: AppPalette.primaryDark,
+  },
+  tirageActionText: {
+    fontSize: 14,
+    fontWeight: 'bold',
+    color: AppPalette.text,
+  },
+  tirageDoneText: {
+    color: AppPalette.surface,
+  },
+  pageNavRowWide: {
+    gap: 14,
+    paddingVertical: 6,
+  },
+  pageNavButton: {
+    minWidth: 34,
+    minHeight: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 7,
+    borderWidth: 1,
+    borderColor: AppPalette.primarySelected,
+    backgroundColor: AppPalette.surface,
+    paddingHorizontal: 8,
+  },
+  pageNavButtonWide: {
+    minWidth: 48,
+    minHeight: 40,
+    borderRadius: 9,
+    paddingHorizontal: 14,
+  },
+  pageNavButtonDisabled: {
+    opacity: 0.4,
+  },
+  pageNavAddButton: {
+    backgroundColor: AppPalette.primary,
+    borderColor: AppPalette.primaryDark,
+  },
+  pageNavButtonText: {
+    fontSize: 18,
+    fontWeight: 'bold',
+    color: AppPalette.primary,
+  },
+  pageNavButtonTextWide: {
+    fontSize: 24,
+  },
+  pageNavButtonTextDisabled: {
+    color: AppPalette.border,
+  },
+  pageNavAddText: {
+    color: AppPalette.surface,
+  },
+  pageNavLabel: {
+    fontSize: 12,
+    fontWeight: 'bold',
+    color: AppPalette.primary,
+    minWidth: 34,
+    textAlign: 'center',
+  },
+  pageNavLabelWide: {
+    fontSize: 16,
+    minWidth: 48,
   },
   tableHeaderCell: {
     flex: 1,

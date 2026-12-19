@@ -30,6 +30,7 @@ type CloudTicketRow = {
   ticket_id: string;
   user_code: string | null;
   date: string;
+  date_to?: string | null;
   time: string | null;
   code: string | null;
   user_name: string | null;
@@ -353,6 +354,7 @@ class SupabaseSyncService {
       ticket_id: ticket.ticketId,
       user_code: ownerCode,
       date: normalizeTicketDate(ticket.date),
+      date_to: ticket.dateTo ? normalizeTicketDate(ticket.dateTo) : null,
       time: ticket.time ?? null,
       user_name: ticket.userName || null,
       code: ticket.code || ownerCode,
@@ -410,6 +412,7 @@ class SupabaseSyncService {
       return {
         ticketId: item.ticket_id,
         date: item.date,
+        dateTo: item.date_to ?? undefined,
         code: item.user_code ?? item.code ?? undefined,
         numbers: item.numbers ?? [],
         prices: item.prices ?? [],

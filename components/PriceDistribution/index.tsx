@@ -7,7 +7,7 @@ import React, { Fragment, useCallback, useEffect, useMemo, useRef, useState } fr
 import { ActivityIndicator, Alert, Modal, Platform, ScrollView, StyleSheet, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useOrientation } from '../../hooks/useOrientation';
 import { useTickets } from '../../hooks/useTickets';
-import { formatTicketDate, Ticket } from '../../models/Ticket';
+import { formatTicketDate, ticketCoversDate, Ticket } from '../../models/Ticket';
 import { authStore } from '../../services/auth/store';
 import { fetchPriceDistribution, savePriceDistributionToCloud } from '../../services/priceDistributionService';
 import { ra9mRabee7Service } from '../../services/ra9mRabee7Service';
@@ -109,6 +109,7 @@ const TicketDetail: React.FC<TicketDetailProps> = ({ ticket, visible, onClose })
                 <ThemedText style={styles.detailLabel}>Date:</ThemedText>
                 <ThemedText style={styles.detailText}>
                   {formatTicketDate(ticket.date)}
+                  {ticket.dateTo ? ` → ${formatTicketDate(ticket.dateTo)}` : ''}
                 </ThemedText>
               </View>
               
@@ -466,9 +467,9 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
         return;
       }
 
-      // Format ticket date as YYYY-MM-DD in local timezone for consistent comparison
-      const ticketDate = `${ticketDateObj.getFullYear()}-${String(ticketDateObj.getMonth() + 1).padStart(2, '0')}-${String(ticketDateObj.getDate()).padStart(2, '0')}`;
-      if (ticketDate !== targetDate) return;
+      // Skip tickets whose date range doesn't cover the target day
+      // (handles tirage tickets: date..dateTo, Sundays excluded)
+      if (!ticketCoversDate(ticket, targetDate)) return;
 
       // Handle both modern `items` and legacy `numbers`/`prices` arrays
       const itemsToProcess = (ticket.items && ticket.items.length > 0)
@@ -561,14 +562,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
   const selectedDateString = `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, '0')}-${String(selectedDate.getDate()).padStart(2, '0')}`;
 
   const ticketsForDate = useMemo(
-    () => userTickets.filter(ticket => {
-      const ticketDateObj = getTicketDateObj(ticket);
-      if (!ticketDateObj) return false;
-
-      // Format ticket date as YYYY-MM-DD in local timezone for consistent comparison
-      const ticketDateString = `${ticketDateObj.getFullYear()}-${String(ticketDateObj.getMonth() + 1).padStart(2, '0')}-${String(ticketDateObj.getDate()).padStart(2, '0')}`;
-      return ticketDateString === selectedDateString;
-    }),
+    () => userTickets.filter(ticket => ticketCoversDate(ticket, selectedDateString)),
     [userTickets, selectedDateString]
   );
 

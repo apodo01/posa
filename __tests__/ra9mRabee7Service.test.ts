@@ -64,7 +64,9 @@ describe('Ra9mRabee7Service local agenda persistence', () => {
     cloud.isOnline.mockResolvedValue(true);
     cloud.getMonthlyAgenda.mockResolvedValue(cloudAgenda);
 
-    const agenda = await ra9mRabee7Service.getMonthlyAgenda(5, 2027);
+    // forceRefresh awaits the cloud merge; plain calls return local data
+    // immediately and revalidate in the background.
+    const agenda = await ra9mRabee7Service.getMonthlyAgenda(5, 2027, { forceRefresh: true });
 
     expect(agenda.numbers).toEqual(cloudAgenda.numbers);
     expect(storage.setItem).toHaveBeenCalledWith(

@@ -7,6 +7,7 @@ import { Ticket } from '../models/Ticket';
 interface FakeRow {
   ticket_id: string;
   date: string;
+  date_to?: string | null;
   time: string;
   user_name: string | null;
   code: string | null;
@@ -48,15 +49,16 @@ jest.mock('expo-sqlite', () => ({
         const row: FakeRow = {
           ticket_id: params[0] as string,
           date: params[1] as string,
-          time: params[2] as string,
-          user_name: params[3] as string | null,
-          code: params[4] as string | null,
-          phone: params[5] as string | null,
-          numbers: params[6] as string | null,
-          prices: params[7] as string | null,
-          total: params[8] as string | null,
-          timestamp: params[9] as number | null,
-          qr_data: params[10] as string | null,
+          date_to: params[2] as string | null,
+          time: params[3] as string,
+          user_name: params[4] as string | null,
+          code: params[5] as string | null,
+          phone: params[6] as string | null,
+          numbers: params[7] as string | null,
+          prices: params[8] as string | null,
+          total: params[9] as string | null,
+          timestamp: params[10] as number | null,
+          qr_data: params[11] as string | null,
           synced,
         };
         const idx = mockDbRows.findIndex(r => r.ticket_id === row.ticket_id);
@@ -69,18 +71,19 @@ jest.mock('expo-sqlite', () => ({
         return { lastInsertRowId: 0, changes: row ? 1 : 0 };
       }
       if (sql.startsWith('UPDATE tickets SET')) {
-        const row = mockDbRows.find(r => r.ticket_id === params[10]);
+        const row = mockDbRows.find(r => r.ticket_id === params[11]);
         if (row) {
           row.date = params[0] as string;
-          row.time = params[1] as string;
-          row.user_name = params[2] as string | null;
-          row.code = params[3] as string | null;
-          row.phone = params[4] as string | null;
-          row.numbers = params[5] as string | null;
-          row.prices = params[6] as string | null;
-          row.total = params[7] as string | null;
-          row.timestamp = params[8] as number | null;
-          row.qr_data = params[9] as string | null;
+          row.date_to = params[1] as string | null;
+          row.time = params[2] as string;
+          row.user_name = params[3] as string | null;
+          row.code = params[4] as string | null;
+          row.phone = params[5] as string | null;
+          row.numbers = params[6] as string | null;
+          row.prices = params[7] as string | null;
+          row.total = params[8] as string | null;
+          row.timestamp = params[9] as number | null;
+          row.qr_data = params[10] as string | null;
           row.synced = 0;
         }
         return { lastInsertRowId: 0, changes: row ? 1 : 0 };

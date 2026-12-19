@@ -28,6 +28,12 @@ export interface GroupedTicketItem {
 export interface Ticket {
   ticketId: string;
   date: string;
+  /**
+   * Optional end date (DD/MM/YYYY) for "tirage" tickets that repeat the same
+   * numbers on every working day from `date` to `dateTo` (Sundays excluded).
+   * Absent/undefined means a single-day ticket.
+   */
+  dateTo?: string;
   time: string;
   userName: string;
   code?: string;
@@ -69,6 +75,84 @@ let lastTicketTimestamp = 0;
 export function createTicketTimestamp(): number {
   lastTicketTimestamp = Math.max(Date.now(), lastTicketTimestamp + 1);
   return lastTicketTimestamp;
+}
+
+/**
+ * Normalize a ticket date value to YYYY-MM-DD for comparisons.
+ * Accepts YYYY-MM-DD and DD/MM/YYYY; returns null when unparseable.
+ */
+export function ticketDateToYMD(value: string | undefined | null): string | null {
+  if (!value) return null;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  if (iso) {
+    const ymd = `${iso[1]}-${iso[2]}-${iso[3]}`;
+    const d = new Date(`${ymd}T00:00:00`);
+    if (!isNaN(d.getTime())) return ymd;
+  }
+  const dayFirst = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value);
+  if (dayFirst) {
+    return `${dayFirst[3]}-${dayFirst[2].padStart(2, '0')}-${dayFirst[1].padStart(2, '0')}`;
+  }
+  return null;
+}
+
+/**
+ * Format a Date as DD/MM/YYYY (the app's canonical ticket date format).
+ */
+export function formatDateDMY(date: Date): string {
+  return [
+    String(date.getDate()).padStart(2, '0'),
+    String(date.getMonth() + 1).padStart(2, '0'),
+    date.getFullYear(),
+  ].join('/');
+}
+
+/**
+ * Whether a ticket is playable on the given day (YYYY-MM-DD).
+ * - Single-day ticket: active only on its `date`.
+ * - Tirage ticket (dateTo set): active on every day in [date, dateTo]
+ *   EXCEPT Sundays (no ticketing day).
+ */
+export function ticketCoversDate(ticket: Pick<Ticket, 'date' | 'dateTo'>, ymd: string): boolean {
+  const start = ticketDateToYMD(ticket.date);
+  if (!start) return false;
+  const end = ticketDateToYMD(ticket.dateTo) ?? start;
+  if (ymd < start || ymd > end) return false;
+  // Sundays have no draw
+  const [y, m, d] = ymd.split('-').map(Number);
+  if (new Date(y, m - 1, d).getDay() === 0) return false;
+  return true;
+}
+
+/**
+ * Count playable (non-Sunday) days in a YYYY-MM-DD range, inclusive.
+ * Returns at least 1.
+ */
+export function countWorkingDaysInRange(startYMD: string, endYMD: string): number {
+  const start = ticketDateToYMD(startYMD);
+  const end = ticketDateToYMD(endYMD) ?? start;
+  if (!start || !end || end <= start) return 1;
+  const [y0, m0, d0] = start.split('-').map(Number);
+  const [y1, m1, d1] = end.split('-').map(Number);
+  const cur = new Date(y0, m0 - 1, d0);
+  const last = new Date(y1, m1 - 1, d1);
+  let count = 0;
+  while (cur <= last) {
+    if (cur.getDay() !== 0) count++;
+    cur.setDate(cur.getDate() + 1);
+  }
+  return Math.max(count, 1);
+}
+
+/**
+ * Number of playable days a ticket covers: 1 for single-day, otherwise the
+ * working-day count of its tirage range.
+ */
+export function countTirageDays(ticket: Pick<Ticket, 'date' | 'dateTo'>): number {
+  const end = ticketDateToYMD(ticket.dateTo);
+  if (!end) return 1;
+  const start = ticketDateToYMD(ticket.date) ?? end;
+  return countWorkingDaysInRange(start, end);
 }
 
 /**

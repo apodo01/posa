@@ -58,6 +58,12 @@ class TicketRepository {
       } catch {
         // Column already exists
       }
+      // Migration for tirage (date-range) tickets
+      try {
+        await db.execAsync(`ALTER TABLE tickets ADD COLUMN date_to TEXT;`);
+      } catch {
+        // Column already exists
+      }
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_ticket_id ON tickets (ticket_id);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_timestamp ON tickets (timestamp);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_code ON tickets (code);`);
@@ -186,11 +192,12 @@ class TicketRepository {
 
       // Insert into SQLite
       await db.runAsync(
-        `INSERT INTO tickets (ticket_id, date, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tickets (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           ticketWithUserCode.ticketId,
           ticketWithUserCode.date,
+          ticketWithUserCode.dateTo || null,
           ticketWithUserCode.time,
           ticketWithUserCode.userName,
           ticketWithUserCode.code || null,
@@ -259,10 +266,11 @@ class TicketRepository {
       // Update in SQLite (synced = 0 marks it dirty until the cloud push succeeds)
       await db.runAsync(
         `UPDATE tickets SET
-         date = ?, time = ?, user_name = ?, code = ?, phone = ?, numbers = ?, prices = ?, total = ?, timestamp = ?, qr_data = ?, synced = 0
+         date = ?, date_to = ?, time = ?, user_name = ?, code = ?, phone = ?, numbers = ?, prices = ?, total = ?, timestamp = ?, qr_data = ?, synced = 0
          WHERE ticket_id = ?`,
         [
           ticketWithUserCode.date,
+          ticketWithUserCode.dateTo || null,
           ticketWithUserCode.time,
           ticketWithUserCode.userName,
           ticketWithUserCode.code || null,
@@ -547,6 +555,7 @@ class TicketRepository {
     return {
       ticketId: row.ticket_id,
       date: row.date,
+      dateTo: row.date_to || undefined,
       time: row.time,
       userName: row.user_name || '',
       code: row.code || undefined,
@@ -601,11 +610,12 @@ class TicketRepository {
           if (dirtyIds.has(ticket.ticketId)) continue;
           await db.runAsync(
             `INSERT OR REPLACE INTO tickets
-             (ticket_id, date, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, synced)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+             (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, synced)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
             [
               ticket.ticketId,
               ticket.date || '',
+              ticket.dateTo || null,
               ticket.time || '',
               ticket.userName || '',
               ticket.code || null,
@@ -706,11 +716,12 @@ class TicketRepository {
         if (t && typeof t === 'object' && typeof t.ticketId === 'string') {
           try {
             await db.runAsync(
-              `INSERT OR REPLACE INTO tickets (ticket_id, date, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              `INSERT OR REPLACE INTO tickets (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               [
                 t.ticketId,
                 t.date || getLocalDateString(new Date()),
+                t.dateTo || null,
                 t.time || new Date().toLocaleTimeString(),
                 t.userName || '',
                 t.code || null,

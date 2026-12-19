@@ -105,6 +105,7 @@ export function TicketDisplay({
         >
           <Text style={styles.dateTime}>
             <Text style={styles.dateBold}>{formatTicketDate(ticket.date)}</Text>
+            {ticket.dateTo ? ` → ${formatTicketDate(ticket.dateTo)}` : ''}
             {`, ${ticket.time}`}
           </Text>
           <View style={styles.headerRow}>

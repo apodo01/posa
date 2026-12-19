@@ -61,7 +61,7 @@ export const useThermalPrinter = () => {
       // Print header
       await RNPrinter.printText('<CB>=== TICKET ===</CB>\n');
       await RNPrinter.printText(`Ticket ID: ${ticket.ticketId}\n`);
-      await RNPrinter.printText(`Date: ${ticket.date} ${ticket.time}\n`);
+      await RNPrinter.printText(`Date: ${ticket.date}${ticket.dateTo ? ` → ${ticket.dateTo}` : ''} ${ticket.time}\n`);
       await RNPrinter.printText('------------------------\n');
 
       // Print items - use for...of to properly await async operations

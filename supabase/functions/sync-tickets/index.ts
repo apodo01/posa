@@ -265,7 +265,7 @@ Deno.serve(async (req: Request) => {
 
         let query = supabaseAdmin
           .from('tickets')
-          .select('ticket_id, user_code, date, time, code, user_name, phone, numbers, prices, total, timestamp, qr_data')
+          .select('ticket_id, user_code, date, date_to, time, code, user_name, phone, numbers, prices, total, timestamp, qr_data')
           .order('timestamp', { ascending: false })
           .range(offset, offset + limit - 1);
 
@@ -279,7 +279,11 @@ Deno.serve(async (req: Request) => {
           query = query.eq('ticket_id', filters.ticketId);
         }
         if (typeof filters.date === 'string' && filters.date) {
-          query = query.eq('date', filters.date);
+          // Match single-day tickets on that date AND tirage tickets whose
+          // [date, date_to] range covers it (device-loss refetch path).
+          query = query.or(
+            `date.eq.${filters.date},and(date.lte.${filters.date},date_to.gte.${filters.date})`
+          );
         }
 
         const { data, error } = await query;
@@ -304,6 +308,7 @@ Deno.serve(async (req: Request) => {
           ticket_id: ticket.ticket_id,
           user_code: ownerCode,
           date: ticket.date,
+          date_to: ticket.date_to ?? null,
           time: ticket.time ?? null,
           user_name: ticket.user_name ?? null,
           code: ownerCode,
