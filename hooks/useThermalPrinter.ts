@@ -1,8 +1,33 @@
 import { useState } from 'react';
+import { NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import type { Ticket } from '../models/Ticket';
 import { createTicketQrPayload } from '../services/qrService';
 
-const RNPrinter = require('@poriyaalar/react-native-thermal-receipt-printer').default;
+type BlePrinter = typeof import('@poriyaalar/react-native-thermal-receipt-printer').BLEPrinter;
+
+function getBlePrinter(): BlePrinter {
+  if (Platform.OS === 'web' || !NativeModules.RNBLEPrinter) {
+    throw new Error('Bluetooth printing is unavailable in this app build. Use a native build with the printer module installed.');
+  }
+  return require('@poriyaalar/react-native-thermal-receipt-printer').BLEPrinter as BlePrinter;
+}
+
+async function requestPrinterPermissions(): Promise<void> {
+  if (Platform.OS !== 'android') return;
+  const permissions = Number(Platform.Version) >= 31
+    ? [PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN, PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT]
+    : [PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION];
+  const results = await PermissionsAndroid.requestMultiple(permissions);
+  if (permissions.some(permission => results[permission] !== PermissionsAndroid.RESULTS.GRANTED)) {
+    throw new Error('Bluetooth printer permission was denied.');
+  }
+}
+
+function printTextAsync(printer: BlePrinter, text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    printer.printText(text, { keepConnection: true }, () => resolve(), reject);
+  });
+}
 
 export interface PrinterDevice {
   device_name: string;
@@ -18,7 +43,10 @@ export const useThermalPrinter = () => {
   const scanDevices = async () => {
     setIsScanning(true);
     try {
-      const deviceList = await RNPrinter.getDeviceList();
+      const printer = getBlePrinter();
+      await requestPrinterPermissions();
+      await printer.init();
+      const deviceList = await printer.getDeviceList();
       setDevices(deviceList);
       // Don't auto-connect, let user choose which device
     } catch (error) {
@@ -32,7 +60,9 @@ export const useThermalPrinter = () => {
   const connectToDevice = async (device: PrinterDevice) => {
     setIsConnecting(true);
     try {
-      await RNPrinter.connectPrinter(device.inner_mac_address, device.device_name);
+      const printer = getBlePrinter();
+      await requestPrinterPermissions();
+      await printer.connectPrinter(device.inner_mac_address);
       setConnectedDevice(device);
     } catch (error) {
       console.error('Error connecting to device:', error);
@@ -44,7 +74,7 @@ export const useThermalPrinter = () => {
 
   const disconnect = async () => {
     try {
-      await RNPrinter.closeConn();
+      await getBlePrinter().closeConn();
       setConnectedDevice(null);
     } catch (error) {
       console.error('Error disconnecting:', error);
@@ -58,17 +88,18 @@ export const useThermalPrinter = () => {
     }
 
     try {
+      const printer = getBlePrinter();
       // Print header
-      await RNPrinter.printText('<CB>=== TICKET ===</CB>\n');
-      await RNPrinter.printText(`Ticket ID: ${ticket.ticketId}\n`);
-      await RNPrinter.printText(`Date: ${ticket.date}${ticket.dateTo ? ` → ${ticket.dateTo}` : ''} ${ticket.time}\n`);
-      await RNPrinter.printText('------------------------\n');
+      await printTextAsync(printer, '<CB>=== TICKET ===</CB>\n');
+      await printTextAsync(printer, `Ticket ID: ${ticket.ticketId}\n`);
+      await printTextAsync(printer, `Date: ${ticket.date}${ticket.dateTo ? ` → ${ticket.dateTo}` : ''} ${ticket.time}\n`);
+      await printTextAsync(printer, '------------------------\n');
 
       // Print items - use for...of to properly await async operations
       if (ticket.items && ticket.items.length > 0) {
         for (const item of ticket.items) {
           if (item.number && item.price > 0) {
-            await RNPrinter.printText(`${item.number.padEnd(10)} ${item.price.toFixed(2)} DH\n`);
+            await printTextAsync(printer, `${item.number.padEnd(10)} ${item.price.toFixed(2)} DH\n`);
           }
         }
       } else if (ticket.numbers && ticket.prices) {
@@ -77,44 +108,23 @@ export const useThermalPrinter = () => {
           const number = ticket.numbers[i];
           const price = parseFloat(ticket.prices[i] || '0');
           if (number && price > 0) {
-            await RNPrinter.printText(`${number.padEnd(10)} ${price.toFixed(2)} DH\n`);
+            await printTextAsync(printer, `${number.padEnd(10)} ${price.toFixed(2)} DH\n`);
           }
         }
       }
 
-      await RNPrinter.printText('------------------------\n');
-      await RNPrinter.printText(`<CB><B>Total: ${ticket.total} DH</B></CB>\n`);
+      await printTextAsync(printer, '------------------------\n');
+      await printTextAsync(printer, `<CB><B>Total: ${ticket.total} DH</B></CB>\n`);
 
       if (ticket.userName) {
-        await RNPrinter.printText(`User: ${ticket.userName}\n`);
+        await printTextAsync(printer, `User: ${ticket.userName}\n`);
       }
       if (ticket.code) {
-        await RNPrinter.printText(`Code: ${ticket.code}\n`);
+        await printTextAsync(printer, `Code: ${ticket.code}\n`);
       }
 
       const qrPayload = createTicketQrPayload(ticket);
-      try {
-        if (typeof RNPrinter.printQRCode === 'function') {
-          await RNPrinter.printQRCode(qrPayload);
-        } else {
-          await RNPrinter.printText(`QR data: ${qrPayload}\n`);
-        }
-      } catch (qrError) {
-        console.warn('[ThermalPrinter] QR code printing not available:', qrError);
-        await RNPrinter.printText(`QR data: ${qrPayload}\n`);
-      }
-
-      await RNPrinter.printText('\n\n');
-      
-      // Attempt to cut paper (if method exists)
-      try {
-        if (typeof RNPrinter.cutPaper === 'function') {
-          await RNPrinter.cutPaper();
-        }
-      } catch (cutError) {
-        // Not critical if paper cut is not supported
-        console.warn('[ThermalPrinter] Paper cut not available:', cutError);
-      }
+      await printTextAsync(printer, `QR data: ${qrPayload}\n\n`);
     } catch (error) {
       console.error('Error printing ticket:', error);
       throw error;

@@ -1,5 +1,5 @@
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import { Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import NumericAuthInput from '@/components/Auth/NumericAuthInput';
@@ -10,14 +10,6 @@ import { AppPalette } from '@/constants/Colors';
 // Keeps UI clean for regular users. Does not alter existing settings UI.
 export default function HiddenAdminTrigger() {
   const [open, setOpen] = useState(false);
-  const [tick, setTick] = useState(0);
-  const session = useMemo(() => authStore.getSession(), [tick]);
-
-  useEffect(() => {
-    const id = setInterval(() => setTick(t => t + 1), 1000);
-    return () => clearInterval(id);
-  }, []);
-
   const onLongPress = async () => {
     try { await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light); } catch {}
     setOpen(true);

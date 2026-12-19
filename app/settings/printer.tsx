@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Alert, ActivityIndicator, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useThermalPrinter } from '@/hooks/useThermalPrinter';
+import PrinterDeviceList from '@/components/PrinterDeviceList';
 import { AppPalette } from '@/constants/Colors';
 
 export default function PrinterSettingsScreen() {
@@ -8,6 +9,8 @@ export default function PrinterSettingsScreen() {
 
   // Thermal printer hook
   const {
+    devices,
+    connectToDevice,
     connectedDevice,
     isScanning,
     isConnecting,
@@ -115,6 +118,8 @@ export default function PrinterSettingsScreen() {
           </TouchableOpacity>
         )}
       </View>
+
+      {!connectedDevice && <PrinterDeviceList devices={devices} connecting={isConnecting} onConnect={connectToDevice} />}
 
       <View style={styles.infoContainer}>
         <Text style={styles.infoTitle}>Instructions:</Text>

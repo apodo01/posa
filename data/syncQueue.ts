@@ -25,6 +25,7 @@ export class SyncQueue<T> {
   private queueKey: string;
   private loadPromise: Promise<void>;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistence: Promise<void> = Promise.resolve();
   private static readonly SAVE_DEBOUNCE_MS = 250;
 
   constructor(queueKey: string = 'sync_queue') {
@@ -59,7 +60,7 @@ export class SyncQueue<T> {
     }
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      void this.persistQueue();
+      void this.persistQueue().catch(() => {});
     }, SyncQueue.SAVE_DEBOUNCE_MS);
   }
 
@@ -74,12 +75,11 @@ export class SyncQueue<T> {
     await this.persistQueue();
   }
 
-  private async persistQueue(): Promise<void> {
-    try {
-      await AsyncStorage.setItem(this.queueKey, JSON.stringify(this.queue));
-    } catch (error) {
-      console.error(`Failed to save sync queue (${this.queueKey}):`, error);
-    }
+  private persistQueue(): Promise<void> {
+    const snapshot = JSON.stringify(this.queue);
+    const write = this.persistence.then(() => AsyncStorage.setItem(this.queueKey, snapshot));
+    this.persistence = write.catch(() => {});
+    return write;
   }
 
   /**
@@ -119,6 +119,20 @@ export class SyncQueue<T> {
     if (this.queue.length === 0) {
       await this.updateSyncStatus(true);
     }
+  }
+
+  /** Remove only the operation that was actually acknowledged. */
+  async removeIfCurrent(operation: QueuedOperation<T>): Promise<boolean> {
+    await this.waitUntilLoaded();
+    const index = this.queue.indexOf(operation);
+    if (index < 0) return false;
+    this.queue.splice(index, 1);
+    this.scheduleSave();
+    return true;
+  }
+
+  isCurrent(operation: QueuedOperation<T>): boolean {
+    return this.queue.includes(operation);
   }
 
   /**

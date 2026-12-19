@@ -30,8 +30,9 @@ export default function BleScreen() {
       // Best-effort thermal receipt printer / BLE discovery
       let discovered: Peripheral[] = [];
       try {
-        const RNPrinter = require('@poriyaalar/react-native-thermal-receipt-printer')?.default;
+        const { BLEPrinter: RNPrinter } = await import('@poriyaalar/react-native-thermal-receipt-printer');
         if (RNPrinter && typeof RNPrinter.getDeviceList === 'function') {
+          await RNPrinter.init();
           const list = await RNPrinter.getDeviceList();
           if (Array.isArray(list)) {
             discovered = list.map((d: any) => ({
@@ -61,14 +62,8 @@ export default function BleScreen() {
   const handleConnect = async (device: Peripheral) => {
     setIsConnecting(true);
     try {
-      try {
-        const RNPrinter = require('@poriyaalar/react-native-thermal-receipt-printer')?.default;
-        if (RNPrinter && typeof RNPrinter.connectPrinter === 'function') {
-          await RNPrinter.connectPrinter(device.id, device.name || '');
-        }
-      } catch (e) {
-        console.warn('[BLE] Direct connectPrinter notice:', e);
-      }
+      const { BLEPrinter } = await import('@poriyaalar/react-native-thermal-receipt-printer');
+      await BLEPrinter.connectPrinter(device.id);
       setConnectedDevice(device);
       Alert.alert('Connected', `Successfully connected to ${device.name || device.id}`);
     } catch (err) {
@@ -81,7 +76,7 @@ export default function BleScreen() {
 
   const handleDisconnect = async () => {
     try {
-      const RNPrinter = require('@poriyaalar/react-native-thermal-receipt-printer')?.default;
+      const { BLEPrinter: RNPrinter } = await import('@poriyaalar/react-native-thermal-receipt-printer');
       if (RNPrinter && typeof RNPrinter.closeConn === 'function') {
         await RNPrinter.closeConn();
       }

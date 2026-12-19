@@ -18,15 +18,29 @@ interface FakeRow {
   timestamp: number | null;
   qr_data: string | null;
   synced: number;
+  items?: string | null;
+  dirty_type?: string;
 }
 
 const mockDbRows: FakeRow[] = [];
+const mockDeletions: Array<{ ticket_id: string; data: string; synced: number }> = [];
 
 jest.mock('expo-sqlite', () => ({
   openDatabaseSync: () => ({
     execAsync: jest.fn(async () => {}),
     withTransactionAsync: jest.fn(async (task: () => Promise<void>) => task()),
     getAllAsync: jest.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM ticket_deletions')) {
+        return sql.includes('WHERE synced = 0') ? mockDeletions.filter(r => r.synced === 0) : [...mockDeletions];
+      }
+      if (sql.includes('LIMIT ? OFFSET ?')) {
+        const scoped = sql.includes('WHERE code = ?');
+        const rows = mockDbRows.filter(row => !scoped || row.code === params[0])
+          .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0) || b.ticket_id.localeCompare(a.ticket_id));
+        const limit = Number(params[scoped ? 1 : 0]);
+        const offset = Number(params[scoped ? 2 : 1]);
+        return rows.slice(offset, offset + limit);
+      }
       if (sql.includes('WHERE synced = 0')) {
         return mockDbRows.filter(r => r.synced === 0);
       }
@@ -38,12 +52,34 @@ jest.mock('expo-sqlite', () => ({
       return [...mockDbRows].sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
     }),
     getFirstAsync: jest.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM ticket_deletions')) return mockDeletions.find(r => r.ticket_id === params[0]) ?? null;
       if (sql.includes('AND code = ?')) {
         return mockDbRows.find(r => r.ticket_id === params[0] && r.code === params[1]) ?? null;
       }
       return mockDbRows.find(r => r.ticket_id === params[0]) ?? null;
     }),
     runAsync: jest.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('INTO ticket_deletions')) {
+        const idx = mockDeletions.findIndex(r => r.ticket_id === params[0]);
+        const row = { ticket_id: params[0] as string, data: params[1] as string, synced: 0 };
+        if (idx >= 0) mockDeletions[idx] = row; else mockDeletions.push(row);
+        return { changes: 1 };
+      }
+      if (sql.startsWith('UPDATE ticket_deletions SET synced')) {
+        const row = mockDeletions.find(r => r.ticket_id === params[0]);
+        if (row) row.synced = 1;
+        return { changes: 1 };
+      }
+      if (sql.startsWith('DELETE FROM ticket_deletions')) {
+        const idx = mockDeletions.findIndex(r => r.ticket_id === params[0]);
+        if (idx >= 0) mockDeletions.splice(idx, 1);
+        return { changes: 1 };
+      }
+      if (sql.startsWith('UPDATE tickets SET dirty_type')) {
+        const row = mockDbRows.find(r => r.ticket_id === params[0]);
+        if (row) row.dirty_type = 'update';
+        return { changes: 1 };
+      }
       if (sql.startsWith('INSERT')) {
         const synced = sql.includes('synced') ? 1 : 0;
         const row: FakeRow = {
@@ -60,6 +96,8 @@ jest.mock('expo-sqlite', () => ({
           timestamp: params[10] as number | null,
           qr_data: params[11] as string | null,
           synced,
+          items: params[12] as string | null,
+          dirty_type: 'create',
         };
         const idx = mockDbRows.findIndex(r => r.ticket_id === row.ticket_id);
         if (idx >= 0) mockDbRows[idx] = row; else mockDbRows.push(row);
@@ -71,7 +109,7 @@ jest.mock('expo-sqlite', () => ({
         return { lastInsertRowId: 0, changes: row ? 1 : 0 };
       }
       if (sql.startsWith('UPDATE tickets SET')) {
-        const row = mockDbRows.find(r => r.ticket_id === params[11]);
+        const row = mockDbRows.find(r => r.ticket_id === params[12]);
         if (row) {
           row.date = params[0] as string;
           row.date_to = params[1] as string | null;
@@ -84,6 +122,8 @@ jest.mock('expo-sqlite', () => ({
           row.total = params[8] as string | null;
           row.timestamp = params[9] as number | null;
           row.qr_data = params[10] as string | null;
+          row.items = params[11] as string | null;
+          row.dirty_type = row.synced === 0 && row.dirty_type === 'create' ? 'create' : 'update';
           row.synced = 0;
         }
         return { lastInsertRowId: 0, changes: row ? 1 : 0 };
@@ -178,6 +218,7 @@ describe('ticketRepository sync & event semantics', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockDbRows.length = 0;
+    mockDeletions.length = 0;
     mockCloud.isOnline.mockResolvedValue(true);
   });
 
@@ -245,4 +286,62 @@ describe('ticketRepository sync & event semantics', () => {
     await ticketRepository.syncWithCloud();
     expect(mockCloud.createTicketInCloud).not.toHaveBeenCalled();
   });
+  it('does not restore a pending deletion from an older cloud response', async () => {
+    mockCloud.isOnline.mockResolvedValue(false);
+    const ticket = makeTicket('t-delete-1');
+    await ticketRepository.createTicket(ticket);
+    await ticketRepository.deleteTicket(ticket.ticketId);
+    expect(await ticketRepository.upsertTicketsFromCloud([ticket])).toBe(0);
+    expect(await ticketRepository.getTicketById(ticket.ticketId)).toBeNull();
+    await flush();
+    mockCloud.isOnline.mockResolvedValue(true);
+    await ticketRepository.syncWithCloud();
+    expect(mockDeletions[0]?.synced).toBe(1);
+    expect(await ticketRepository.upsertTicketsFromCloud([ticket])).toBe(0);
+  });
+
+  it('preserves items and their legacy arrays across a local reload', async () => {
+    mockCloud.isOnline.mockResolvedValue(false);
+    const ticket = makeTicket('t-items-1', {
+      items: [{ number: '12', price: 5 }, { number: '12', price: 3 }],
+      numbers: [], prices: [], total: '8',
+    });
+    await ticketRepository.createTicket(ticket);
+    const local = await ticketRepository.getTicketById(ticket.ticketId);
+    expect(local?.items).toEqual(ticket.items);
+    expect(local?.numbers).toEqual(['12', '12']);
+    expect(local?.prices).toEqual(['5', '3']);
+    await flush();
+  });
+
+  it('keeps a newer edit pending when an older update is acknowledged', async () => {
+    const ticket = makeTicket('t-race-1');
+    await ticketRepository.createTicket(ticket);
+    await flush(15);
+    let finishOld!: () => void;
+    const oldRequest = new Promise<void>(resolve => { finishOld = resolve; });
+    mockCloud.updateTicketInCloud.mockImplementationOnce(() => oldRequest);
+    await ticketRepository.updateTicket({ ...ticket, numbers: ['11'] });
+    await flush();
+    expect(mockCloud.updateTicketInCloud).toHaveBeenCalledTimes(1);
+    await ticketRepository.updateTicket({ ...ticket, numbers: ['22'] });
+    finishOld();
+    await flush(25);
+    expect(mockCloud.updateTicketInCloud).toHaveBeenLastCalledWith(
+      expect.objectContaining({ numbers: ['22'] }),
+    );
+    expect((await ticketRepository.getTicketById(ticket.ticketId))?.numbers).toEqual(['22']);
+    expect((await ticketRepository.getSyncStatus()).pendingOperations).toBe(0);
+  });
+
+  it('reads history in stable bounded pages', async () => {
+    await ticketRepository.upsertTicketsFromCloud(
+      ['page-a', 'page-b', 'page-c'].map(id => makeTicket(id)),
+    );
+    const first = await ticketRepository.getTicketsPage(2, 0);
+    const second = await ticketRepository.getTicketsPage(2, 2);
+    expect(first.map(ticket => ticket.ticketId)).toEqual(['page-c', 'page-b']);
+    expect(second.map(ticket => ticket.ticketId)).toEqual(['page-a']);
+  });
+
 });

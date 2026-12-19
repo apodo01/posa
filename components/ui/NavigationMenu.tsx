@@ -1,13 +1,15 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { type ComponentProps } from 'react';
 import {
+  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
-  useWindowDimensions,
   View,
 } from 'react-native';
 import { AppPalette } from '@/constants/Colors';
+import { navigationLayout } from '@/utils/responsiveLayout';
+import { useScreenContentWidth } from '@/hooks/useScreenContentWidth';
 
 type MenuItem = {
   label: string;
@@ -20,29 +22,26 @@ type NavigationMenuProps = {
 };
 
 export function NavigationMenu({ items }: NavigationMenuProps) {
-  const { width, height } = useWindowDimensions();
-  const isLandscape = width > height;
+  const { cardWidth } = navigationLayout(useScreenContentWidth());
 
   return (
     <View style={styles.screen}>
-      <View style={[styles.content, isLandscape && styles.contentLandscape]}>
-        {items.map(item => (
-          <TouchableOpacity
-            key={item.label}
-            accessibilityRole="button"
-            style={styles.card}
-            onPress={item.onPress}
-            activeOpacity={0.85}
-          >
-            <Ionicons
-              name={item.icon}
-              size={isLandscape ? 36 : 42}
-              color={AppPalette.surface}
-            />
-            <Text style={styles.label}>{item.label}</Text>
-          </TouchableOpacity>
-        ))}
-      </View>
+      <ScrollView contentContainerStyle={styles.scrollContent}>
+        <View style={styles.content}>
+          {items.map(item => (
+            <TouchableOpacity
+              key={item.label}
+              accessibilityRole="button"
+              style={[styles.card, { width: cardWidth }]}
+              onPress={item.onPress}
+              activeOpacity={0.85}
+            >
+              <Ionicons name={item.icon} size={36} color={AppPalette.surface} />
+              <Text style={styles.label}>{item.label}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      </ScrollView>
     </View>
   );
 }
@@ -52,23 +51,18 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: AppPalette.background,
   },
+  scrollContent: { flexGrow: 1, justifyContent: 'center', padding: 16 },
   content: {
-    flex: 1,
     width: '100%',
-    maxWidth: 560,
+    maxWidth: 1018,
     alignSelf: 'center',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'center',
-    padding: 16,
     gap: 12,
   },
-  contentLandscape: {
-    flexDirection: 'row',
-    maxWidth: 1050,
-  },
   card: {
-    flex: 1,
     minHeight: 112,
-    maxHeight: 190,
     borderRadius: 16,
     padding: 16,
     alignItems: 'center',

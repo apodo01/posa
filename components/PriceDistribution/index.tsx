@@ -3,13 +3,12 @@ import { File, Paths } from 'expo-file-system';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import { useFocusEffect } from 'expo-router';
-import React, { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Fragment, useCallback, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Platform, ScrollView, StyleSheet, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useOrientation } from '../../hooks/useOrientation';
 import { useTickets } from '../../hooks/useTickets';
 import { formatTicketDate, ticketCoversDate, Ticket } from '../../models/Ticket';
 import { authStore } from '../../services/auth/store';
-import { fetchPriceDistribution, savePriceDistributionToCloud } from '../../services/priceDistributionService';
 import { ra9mRabee7Service } from '../../services/ra9mRabee7Service';
 import { CloudSync } from '@/services/cloudSync';
 import { ThemedText } from '../ThemedText';
@@ -186,7 +185,6 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
   const { width } = useWindowDimensions();
   const isLandscape = orientation === 'landscape';
   const isWideLandscape = orientation === 'landscape' && width > 800;
-  const isLargeLandscape = orientation === 'landscape' && width > 1000;
 
   const { tickets, loading } = useTickets();
   const sessionCode = authStore.getSession().code;
@@ -198,7 +196,6 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     () => new Map(userTickets.map(ticket => [ticket.ticketId, ticket])),
     [userTickets]
   );
-  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [selectedTicket, setSelectedTicket] = useState<Ticket | null>(null);
   const [modalVisible, setModalVisible] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -206,26 +203,6 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
   const [isExporting, setIsExporting] = useState(false);
   const [winningNumberLoading, setWinningNumberLoading] = useState(true);
   const winningNumberRequest = useRef(0);
-  // Fallback distribution (empty sheets) used only until tickets finish loading
-  const [initialDistribution] = useState<DailyPriceDistribution>({
-    // Use local date components to avoid UTC shifting
-    date: [
-      date.getFullYear(),
-      String(date.getMonth() + 1).padStart(2, '0'),
-      String(date.getDate()).padStart(2, '0'),
-    ].join('-'),
-    sheets: PRICE_DENOMINATIONS.map(denomination => ({
-      denomination,
-      numbers: [],
-      total: 0,
-      count: 0
-    })),
-    globalTotal: 0,
-    totalCount: 0
-  });
-  // Last distribution persisted via the price-distribution sync queue (fallback)
-  const [cloudDistribution, setCloudDistribution] = useState<DailyPriceDistribution | null>(null);
-
   const [winningNumber, setWinningNumber] = useState<string | null>(null);
   
 
@@ -301,28 +278,6 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
       setIsExporting(false);
     }
   };
-
-  useEffect(() => {
-    const loadFromCloud = async () => {
-      try {
-        // Use LOCAL date to prevent UTC shifting the day
-        const dateStr = [
-          selectedDate.getFullYear(),
-          String(selectedDate.getMonth() + 1).padStart(2, '0'),
-          String(selectedDate.getDate()).padStart(2, '0'),
-        ].join('-');
-        const cloudData = await fetchPriceDistribution(dateStr);
-        if (cloudData) {
-          setCloudDistribution(cloudData);
-        }
-      } catch (error) {
-        console.error('Error loading from cloud:', error);
-        setCloudSyncError('Failed to load data from cloud');
-      }
-    };
-
-    loadFromCloud();
-  }, [selectedDate]);
 
   const loadWinningNumber = useCallback(async () => {
     const requestId = ++winningNumberRequest.current;
@@ -482,7 +437,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
             price: Number(ticket.prices[index] || '0')
           }));
 
-      itemsToProcess.forEach((item: { number: string; price: number }) => {
+      itemsToProcess.forEach((item: { number: string; price: number }, itemIndex: number) => {
         // Validate ticket number and price
         if (!item.number || !item.price || isNaN(item.price) || item.price <= 0) {
           return;
@@ -496,6 +451,8 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
         const ticketNumber: TicketNumber = {
           number: item.number,
           ticketId: ticket.ticketId,
+          itemIndex,
+          coinIndex: 0,
           price: item.price,
           timestamp: ticket.timestamp ? new Date(ticket.timestamp) : new Date(),
           userId: ticket.code || '',
@@ -508,10 +465,12 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
         const itemTimestamp = ticket.timestamp ? new Date(ticket.timestamp) : new Date();
 
         // Add each "coin" to the correct denomination sheet
-        coinValues.forEach(value => {
+        coinValues.forEach((value, coinIndex) => {
           const sheet = newDistribution.sheets.find((s: PriceSheet) => s.denomination === value);
           if (sheet) {
             sheet.numbers.push({
+              itemIndex,
+              coinIndex,
               number: item.number,
               ticketId: ticket.ticketId,
               price: value,
@@ -537,25 +496,17 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     return { distribution: newDistribution, totalPayout: payoutTotal };
   }, [userTickets, loading, selectedDate, winningNumber, splitPriceValues]);
 
-  // Derived display values: computed distribution wins; cloud-cached or empty
-  // distribution is only a fallback while tickets are still loading.
-  const distribution = distributionResult?.distribution ?? cloudDistribution ?? initialDistribution;
+  const distribution = distributionResult?.distribution ?? {
+    date: [
+      selectedDate.getFullYear(),
+      String(selectedDate.getMonth() + 1).padStart(2, '0'),
+      String(selectedDate.getDate()).padStart(2, '0'),
+    ].join('-'),
+    sheets: PRICE_DENOMINATIONS.map(denomination => ({ denomination, numbers: [], total: 0, count: 0 })),
+    globalTotal: 0,
+    totalCount: 0,
+  };
   const totalPayout = distributionResult?.totalPayout ?? 0;
-
-  // Persist the computed distribution (cloud write debounced)
-  useEffect(() => {
-    if (!distributionResult) return;
-
-    const timer = setTimeout(() => {
-      savePriceDistributionToCloud(distributionResult.distribution)
-        .then(() => setCloudSyncError(null))
-        .catch((error) => {
-          console.error('Error syncing to cloud:', error);
-          setCloudSyncError('Failed to sync with cloud');
-        });
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [distributionResult]);
 
   // AGGREGATE NAME/REFERENCE FOR HEADER ROW
   // Format selected date as YYYY-MM-DD in local timezone for consistent comparison
@@ -619,11 +570,6 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
             onDismiss={() => setShowDatePicker(false)}
           />
         )}
-        {cloudSyncError && (
-          <ThemedText style={[styles.errorText, isLandscape && styles.errorTextLandscape]}>
-            {cloudSyncError}
-          </ThemedText>
-        )}
       </View>
 
       {/* Main Content Area */}
@@ -683,7 +629,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
                         showsVerticalScrollIndicator={true}
                       >
                         <View style={styles.itemsContainer}>
-                          {columnNumbers.map((number, itemIndex) => {
+                          {columnNumbers.map(number => {
                             const ticket = ticketsById.get(number.ticketId);
                             const winType = getTicketWinType(number.number, winningNumber);
                             const itemStyle = [
@@ -693,7 +639,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
 
                             return (
                               <TouchableOpacity
-                                key={`${number.ticketId}-${number.number}-${itemIndex}`}
+                                key={`${number.ticketId}-${number.itemIndex}-${number.coinIndex}`}
                                 style={itemStyle}
                                 onLongPress={() => {
                                   if (ticket) {
@@ -1032,12 +978,12 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     borderWidth: 1,
     borderColor: AppPalette.borderLight,
-    minWidth: 60,
-    maxWidth: 85,
+    minWidth: 80,
+    maxWidth: 110,
   },
   columnLandscape: {
-    minWidth: 50,
-    maxWidth: 70,
+    minWidth: 80,
+    maxWidth: 100,
   },
   columnHeader: {
     paddingVertical: 2,
@@ -1073,7 +1019,7 @@ const styles = StyleSheet.create({
     borderColor: AppPalette.border,
     alignItems: 'center',
     justifyContent: 'center',
-    minWidth: 70,
+    width: '90%',
     elevation: 1,
   },
   itemNumberText: {
@@ -1368,8 +1314,8 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   columnWideLandscape: {
-    minWidth: 60,
-    maxWidth: 85,
+    minWidth: 80,
+    maxWidth: 110,
   },
   columnHeaderLandscape: {
     paddingVertical: 1,

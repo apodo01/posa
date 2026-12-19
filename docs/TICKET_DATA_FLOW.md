@@ -10,7 +10,7 @@
 ┌─────────────────────────────────────────────────────────────────────┐
 │ 1. AUTH                                                          │
 │    User / Admin logs in with code + PIN.                            │
-│    - Code `001`  → role = admin (sees all users' tickets)           │
+│    - Code `001`  → role = admin (local tickets; explicit fetch by code)           │
 │    - Code `002+` → role = user  (sees only own tickets)             │
 │    Session (role, code, active PIN) lives in memory only.           │
 └──────────────────────────────┬──────────────────────────────────────┘
@@ -38,7 +38,7 @@
 │    After local write, the ticket is pushed to Supabase:             │
 │    - Online  → direct edge-function call (`sync-tickets`)           │
 │    - Offline / failure → op is queued, retried on next sync         │
-│    Queue must be efficient: no full-queue rewrites per operation.   │
+│    Queue saves are debounced and serialized.   │
 └──────────────────────────────┬──────────────────────────────────────┘
                                ▼
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -69,7 +69,7 @@
 
 | Role  | Code    | Ticket visibility            |
 |-------|---------|------------------------------|
-| Admin | `001`   | All users' tickets           |
+| Admin | `001`   | Local tickets and explicit fetch by code |
 | User  | `00X`   | Only tickets with own `code` |
 
 > **Decision (2026-12-17):** a dedicated admin dashboard showing all users' activity is a **future feature**. For now each user (including admin `001`) fetches/views only their own tickets. The repository already supports admin fetching any `code`; only the UI picker is missing — add it when the admin dashboard is built. Until then, treat admin's local ticket set as "tickets created on this device" and do not assume it contains other users' tickets.
@@ -81,7 +81,7 @@
 
 | Layer      | Technology        | Role                                  |
 |------------|-------------------|---------------------------------------|
-| Local      | `expo-sqlite`     | Source of truth for reads; offline OK |
+| Local      | `expo-sqlite`     | Source of truth for reads, dirty state and deletion markers |
 | Queue      | `AsyncStorage`    | Pending cloud ops (create/update/del) |
 | Cloud      | Supabase Postgres | Sync target via `sync-tickets` fn     |
 | Auth       | `expo-secure-store` | PINs, device id, cached users       |
@@ -93,7 +93,11 @@
 3. Write to SQLite (`INSERT` / `UPDATE` / `DELETE`).
 4. Emit repository event → UI updates immediately.
 5. Enqueue sync op.
-6. If online → push to Supabase; on success dequeue. On failure → keep queued for retry.
+6. If online → push to Supabase in the background; on success dequeue the acknowledged operation. On failure → keep queued for retry.
+
+Local mutations, cloud merges and acknowledgments are serialized. Acknowledgments only remove the operation that was sent, so a newer edit remains pending. Operations for the same ticket run in order. SQLite dirty rows and deletion markers allow pending work to be recovered if the debounced queue was not saved.
+
+Deleted tickets retain a marker after cloud acknowledgment. Cloud merges skip marked IDs, including responses from fetches started before deletion. Ticket IDs must remain unique. Marker cleanup requires a separate retention policy.
 
 **Invariant:** the UI must never wait on Supabase. Local write completes first; cloud sync is always asynchronous and retried.
 
@@ -112,12 +116,14 @@
 - Each ticket item's price is split into denomination "coins"; parity rule: integer-DH totals avoid 0.5 coins.
 - Winning number lookup is per-date; payout computed against it.
 - Distribution is **recomputed from scratch** whenever the underlying ticket set changes (add / remove / edit / date change).
+- Distributions are generated locally for the selected code and date. There is no separate cloud save or persisted distribution fallback.
+- Ticket items are stored in SQLite. When items are provided, the number and price arrays are also populated for cloud interchange.
 
 #### 2.5.1 Coin identity — the duplicate number/price problem
 
 Two different tickets may legitimately contain the **same number and same price**. Therefore:
 
-- Every split "coin" entry MUST carry its source identity: `ticketId` + item index (or an equivalent unique item key). `number` + `price` alone is **NOT** a valid identity.
+- Every split "coin" entry MUST carry its source identity: `ticketId` + item index + coin index. `number` + `price` alone is **NOT** a valid identity.
 - Removal of a ticket must remove exactly the coins that ticket produced — identified by `ticketId`, never by matching `number`/`price` values. A value-based removal would delete coins belonging to a different ticket that happens to share the same number/price.
 - The safe default is **recompute-from-source**: rebuild the date+code distribution from the current ticket set after any add/remove/edit. Incremental add/remove of coins is only acceptable if every coin is keyed by `ticketId`+item and the removed ticket's full coin set can be enumerated deterministically (same split algorithm, same inputs → same coins).
 - Edge cases that MUST be handled:
@@ -155,23 +161,19 @@ Rules:
 
 ---
 
-## 3. Current implementation vs. spec (gap audit)
+## 3. Implementation status
 
-| # | Spec requirement | Current state | Gap |
-|---|------------------|---------------|-----|
-| 1 | Local-first writes | ✅ `createTicket`/`updateTicket`/`deleteTicket` write SQLite first | OK |
-| 2 | Cloud sync non-blocking | ⚠️ Mostly async, BUT `syncWithCloud` re-enqueues a `'create'` op for **every** local ticket each cycle and processes ops sequentially with one edge call each | Perf/design flaw — queue grows to N ops, retried forever |
-| 3 | Efficient queue | ❌ `SyncQueue.addToQueue`/`removeFromQueue` rewrite the **entire queue JSON** to AsyncStorage per op → O(n²) | Must batch/debounce or store per-key |
-| 4 | Reads local-only | ✅ `getAllTickets` reads SQLite | OK |
-| 5 | No implicit cloud fetch on page open | ✅ Page open does not fetch Supabase | OK |
-| 6 | Fetch-by-code+date merge | ⚠️ `fetchAndStoreTicketsByCode` works but stores each ticket via full `createTicket` path (extra existence check + queue write + possible cloud re-push per ticket) | Should bulk-insert without re-queueing already-cloud tickets |
-| 7 | Distribution per date+code, derived | ⚠️ `PriceDistribution` filters `code`+date correctly, but recomputes via expensive BFS per item and re-runs on every `winningNumber`/`loading` change; also writes result back to cloud queue each recompute | Correctness OK; needs memoization + write debouncing |
-| 8 | Lists recompute on ticket add/remove/edit | ⚠️ Repository emits events and `useTickets` updates state; `PriceDistribution` fully recomputes per selected date so stale coins can't persist **while mounted** — BUT the `'update'` event carries only the NEW ticket, no previous `date`/`code`, so consumers cannot know which other date/code distributions were affected by an edit | Safe today only because recompute is full-per-date; any future incremental/persisted-list logic MUST have previous-state info (see §2.5.2) |
-| 8b | Coin identity on removal | ✅ `TicketNumber` entries carry `ticketId` (see `printUtils`/`splitPrice`) — duplicates by number+price are distinguishable | OK today; MUST be preserved — never key removals by number+price |
-| 9 | Admin sees all / user sees own | ⚠️ Local `getAllTickets` filters by `session.code` unless `role==='admin'`; admin local DB may not contain all users' tickets (cloud sync for admin skips full sync) | Admin list may be incomplete locally — needs explicit per-user fetch |
-| 10 | Virtualized lists | ❌ `history.tsx` uses `ScrollView`+`map` — all tickets mount at once | Use `FlatList` |
+The December 19 changes address the following findings.
 
----
+| Area | Current behavior |
+|------|------------------|
+| Concurrent sync | One sync cycle runs at a time. Acknowledgments remove only the sent operation, and newer edits remain pending. |
+| Deleted tickets | SQLite retains deletion markers. Cloud merges skip marked IDs even after acknowledgment. |
+| Distributions | Computed from local tickets for the active code and date. The unused distribution queue and cloud fallback were removed. |
+| Coin identity | Each generated coin carries its ticket ID, item index and coin index. |
+| Ticket items | SQLite preserves items on create, edit and cloud merge. Number and price arrays are normalized for cloud interchange. |
+
+Automated regression tests cover concurrent edits, pending deletions and item reloads. Device and live-cloud verification remain pending. See the implementation plan for details.
 
 ## 4. Rules for future work
 

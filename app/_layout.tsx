@@ -5,9 +5,11 @@ import 'react-native-url-polyfill/auto'; // must be second for Supabase
 import React, { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { Stack, usePathname, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { setReceiverFullscreen, useReceiverFullscreen } from '@/services/receiverDisplaySettings';
 import { authStore } from '@/services/auth/store';
 import { AppNavigationBar } from '@/components/ui/AppNavigationBar';
-import { AppState, useWindowDimensions, View } from 'react-native';
+import { AppState, Pressable, Text, View } from 'react-native';
 import { CloudSync } from '@/services/cloudSync';
 import { ra9mRabee7Service } from '@/services/ra9mRabee7Service';
 import NetInfo from '@react-native-community/netinfo';
@@ -16,8 +18,9 @@ import type { AgendaRealtimeChange } from '@/services/cloudSync';
 export default function RootLayout() {
   const router = useRouter();
   const pathname = usePathname();
-  const { width, height } = useWindowDimensions();
-  const isLandscape = width > height;
+  const receiverFullscreen = useReceiverFullscreen();
+  const insets = useSafeAreaInsets();
+  const fullscreen = receiverFullscreen && pathname === '/receiver';
 
   useEffect(() => {
     authStore.init().catch(error => {
@@ -83,7 +86,7 @@ export default function RootLayout() {
   }, [router, pathname]);
 
   return (
-    <View style={{ flex: 1, flexDirection: isLandscape ? 'row' : 'column' }}>
+    <View style={{ flex: 1, flexDirection: 'column' }}>
       <View style={{ flex: 1 }}>
         <Stack screenOptions={{ headerShown: false }}>
           <Stack.Screen name="(tabs)" />
@@ -91,8 +94,21 @@ export default function RootLayout() {
           <Stack.Screen name="+not-found" />
         </Stack>
       </View>
-      <AppNavigationBar />
-      <StatusBar style="auto" />
+      {!fullscreen && <AppNavigationBar />}
+      {fullscreen && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Exit Receiver full screen"
+          onPress={() => {
+            void setReceiverFullscreen(false).catch(error => console.warn('Could not save Receiver display settings', error));
+            router.navigate('/(tabs)/settings');
+          }}
+          style={{ position: 'absolute', top: Math.max(insets.top, 8), right: Math.max(insets.right, 8), padding: 8, borderRadius: 8, backgroundColor: '#00000055' }}
+        >
+          <Text style={{ color: '#fff', fontSize: 12 }}>Exit full screen</Text>
+        </Pressable>
+      )}
+      <StatusBar style="auto" hidden={fullscreen} />
     </View>
   );
 }

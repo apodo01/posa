@@ -6,7 +6,6 @@ import {
   Text,
   TouchableOpacity,
   View,
-  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AppPalette } from '@/constants/Colors';
@@ -21,9 +20,7 @@ const destinations = [
 
 export function AppNavigationBar() {
   const pathname = usePathname();
-  const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const isLandscape = width > height;
 
   // Keep the home screen's existing tab bar and layout untouched.
   if (pathname === '/' || pathname === '/index' || pathname === '/auth/lock') {
@@ -46,9 +43,12 @@ export function AppNavigationBar() {
     <View
       style={[
         styles.bar,
-        isLandscape
-          ? [styles.rail, { paddingTop: Math.max(insets.top, 8), paddingBottom: Math.max(insets.bottom, 8) }]
-          : [styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 6) }],
+        styles.bottomBar,
+        {
+          paddingBottom: Math.max(insets.bottom, 6),
+          paddingLeft: Math.max(insets.left, 4),
+          paddingRight: Math.max(insets.right, 4),
+        },
       ]}
     >
       {destinations.map(item => {
@@ -60,12 +60,12 @@ export function AppNavigationBar() {
             accessibilityLabel={item.label}
             accessibilityState={{ selected }}
             onPress={() => router.navigate(item.path as never)}
-            style={[styles.item, isLandscape && styles.railItem, selected && styles.selectedItem]}
+            style={[styles.item, selected && styles.selectedItem]}
             activeOpacity={0.75}
           >
             <Ionicons
               name={item.icon}
-              size={isLandscape ? 21 : 22}
+              size={22}
               color={selected ? AppPalette.primary : AppPalette.mutedText}
             />
             <Text style={[styles.label, selected && styles.selectedLabel]} numberOfLines={1}>
@@ -94,12 +94,6 @@ const styles = StyleSheet.create({
     paddingTop: 5,
     paddingHorizontal: 4,
   },
-  rail: {
-    width: 76,
-    borderRightWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 5,
-    justifyContent: 'space-evenly',
-  },
   item: {
     flex: 1,
     minHeight: 48,
@@ -107,12 +101,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 2,
     borderRadius: 8,
-  },
-  railItem: {
-    flex: 0,
-    minHeight: 52,
-    width: '100%',
-    paddingHorizontal: 2,
   },
   selectedItem: {
     backgroundColor: AppPalette.primaryLight,

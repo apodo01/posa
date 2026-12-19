@@ -2,7 +2,7 @@ import { AppPalette } from '@/constants/Colors';
 import { CloudSync } from '@/services/cloudSync';
 import { broadcastService, type BroadcastPayload, type LiveInputItem } from '@/services/broadcastService';
 import { ra9mRabee7Service } from '@/services/ra9mRabee7Service';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useFocusEffect } from 'expo-router';
 import {
   Animated,
@@ -12,8 +12,14 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 const DISPLAY_TIMEOUT_MS = 20_000;
+const LIVE_INPUT_TIMEOUT_MS = 60_000;
+
+function displayTimeout(payload: BroadcastPayload): number {
+  return payload.type === 'liveInput' ? LIVE_INPUT_TIMEOUT_MS : DISPLAY_TIMEOUT_MS;
+}
 
 type AgendaNumber = { date: string; number: string; timestamp?: number };
 
@@ -35,17 +41,18 @@ function formatPrice(price: number): string {
 
 export default function ReceiverScreen() {
   const { width, height } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const isLandscape = width > height;
   const isWide = width >= 700;
   const [last, setLast] = useState<Exclude<BroadcastPayload, { type: 'randomNumber' }> | null>(null);
   const [winningNumber, setWinningNumber] = useState<AgendaNumber | null>(null);
-  const pulse = useRef(new Animated.Value(0.94)).current;
+  const [pulse] = useState(() => new Animated.Value(0.94));
 
   useFocusEffect(useCallback(() => {
     // Reuse the latest live ticket when switching screens; ignore expired customer data.
     const previous = broadcastService.getLast();
     setLast(
-      isDisplayPayload(previous) && Date.now() - previous.at < DISPLAY_TIMEOUT_MS
+      isDisplayPayload(previous) && Date.now() - previous.at < displayTimeout(previous)
         ? previous
         : null,
     );
@@ -58,7 +65,7 @@ export default function ReceiverScreen() {
 
   useEffect(() => {
     if (!last) return;
-    const remaining = Math.max(0, DISPLAY_TIMEOUT_MS - (Date.now() - last.at));
+    const remaining = Math.max(0, displayTimeout(last) - (Date.now() - last.at));
     const timeout = setTimeout(() => setLast(null), remaining);
     return () => clearTimeout(timeout);
   }, [last]);
@@ -101,6 +108,13 @@ export default function ReceiverScreen() {
   const numberFontSize = Math.min(240, Math.max(68, Math.min(width * 0.28, height * 0.38)));
   const activeLiveInput = last?.type === 'liveInput' ? last : null;
   const activeScanResult = last?.type === 'scanResult' ? last : null;
+  const liveLandscape = isLandscape && !!activeLiveInput;
+  const landscapePaddingLeft = Math.max(12, insets.left);
+  const landscapePaddingRight = Math.max(12, insets.right);
+  const livePanelWidth = Math.min(1180, width - landscapePaddingLeft - landscapePaddingRight);
+  const liveHeroWidth = Math.min(220, Math.max(112, livePanelWidth * 0.21));
+  const liveColumns = Math.max(1, Math.min(5, Math.floor((livePanelWidth - liveHeroWidth - 12 - 24) / 150)));
+
   const items = activeLiveInput?.items ?? activeScanResult?.items ?? [];
   const totalStake = activeScanResult?.totalStake ?? items.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
   const resultTitle = activeScanResult
@@ -112,12 +126,49 @@ export default function ReceiverScreen() {
     : null;
   const shownWinningNumber = activeScanResult ? activeScanResult.winningNumber : winningNumber?.number;
 
+  if (activeLiveInput && !isLandscape) {
+    return (
+      <View style={[styles.screen, styles.portraitLiveScreen, {
+        paddingTop: Math.max(10, insets.top),
+        paddingLeft: Math.max(12, insets.left),
+        paddingRight: Math.max(12, insets.right),
+      }]}>
+        <View style={styles.portraitLiveHeader}>
+          <Text style={styles.portraitLiveTitle}>CURRENT TICKET</Text>
+          <Text style={styles.portraitLiveBadge}>LIVE</Text>
+        </View>
+        <View style={styles.portraitLiveDetails}>
+          <ScrollView
+            style={styles.portraitLiveScroll}
+            contentContainerStyle={styles.portraitLiveEntries}
+          >
+            {items.length ? items.map((item, index) => (
+              <View key={`${item.number}-${index}`} style={styles.itemRow}>
+                <Text style={styles.itemNumber}>{item.number || '—'}</Text>
+                <Text style={styles.itemPrice}>
+                  {Number.isFinite(Number(item.price)) && Number(item.price) > 0
+                    ? `${formatPrice(item.price)} DH` : '—'}
+                </Text>
+              </View>
+            )) : <Text style={styles.emptyItems}>No ticket entries</Text>}
+          </ScrollView>
+          <View style={styles.totalRow}>
+            <Text style={styles.totalLabel}>TOTAL STAKE</Text>
+            <Text style={styles.totalValue}>{formatPrice(totalStake)} DH</Text>
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.screen}>
       <ScrollView
         contentContainerStyle={[
           styles.scrollContent,
-          { padding: width < 380 ? 12 : isLandscape ? 22 : 16, minHeight: Math.max(0, height - 8) },
+          liveLandscape
+            ? { paddingTop: 10, paddingBottom: 10, paddingLeft: landscapePaddingLeft, paddingRight: landscapePaddingRight }
+            : { padding: width < 380 ? 12 : isLandscape ? 22 : 16, minHeight: Math.max(0, height - 8) },
         ]}
         showsVerticalScrollIndicator={false}
       >
@@ -126,17 +177,22 @@ export default function ReceiverScreen() {
             styles.panel,
             { maxWidth: contentMaxWidth },
             isLandscape && isWide ? styles.panelLandscape : null,
+            liveLandscape ? styles.livePanel : null,
           ]}
         >
-          <View style={[styles.hero, isLandscape && isWide ? styles.heroLandscape : null]}>
+          <View style={[
+            styles.hero,
+            isLandscape && isWide ? styles.heroLandscape : null,
+            liveLandscape ? [styles.liveHero, { width: liveHeroWidth }] : null,
+          ]}>
             {(activeLiveInput || activeScanResult) && (
-              <Text style={styles.sectionLabel}>
+              <Text style={[styles.sectionLabel, liveLandscape && styles.liveLabel]}>
                 {activeLiveInput ? 'CURRENT TICKET' : 'TICKET RESULT'}
               </Text>
             )}
 
             {activeLiveInput ? (
-              <Text style={[styles.heroWord, isLandscape && styles.heroWordLandscape]}>LIVE</Text>
+              <Text style={[styles.heroWord, isLandscape && styles.heroWordLandscape, liveLandscape && styles.liveWord]}>LIVE</Text>
             ) : activeScanResult ? (
               <Text
                 adjustsFontSizeToFit
@@ -166,7 +222,7 @@ export default function ReceiverScreen() {
             )}
 
             {activeLiveInput ? (
-              <Text style={styles.subLabel}>Numbers and prices</Text>
+              <Text style={[styles.subLabel, liveLandscape && styles.liveSubLabel]}>Numbers and prices</Text>
             ) : activeScanResult ? (
               <>
                 {typeof activeScanResult.payout === 'number' && activeScanResult.isWin === true && (
@@ -189,7 +245,11 @@ export default function ReceiverScreen() {
           </View>
 
           {(activeLiveInput || activeScanResult) && (
-            <View style={[styles.details, isLandscape && isWide ? styles.detailsLandscape : null]}>
+            <View style={[
+              styles.details,
+              isLandscape && isWide ? styles.detailsLandscape : null,
+              liveLandscape ? styles.liveDetails : null,
+            ]}>
               {activeScanResult && shownWinningNumber && (
                 <View style={styles.winningNumberRow}>
                   <Text style={styles.detailLabel}>Winning number</Text>
@@ -198,11 +258,15 @@ export default function ReceiverScreen() {
               )}
 
               {items.length > 0 ? (
-                <View style={styles.itemList}>
+                <View style={[styles.itemList, liveLandscape && styles.liveGrid]}>
                   {items.map((item, index) => (
-                    <View key={`${item.number}-${index}`} style={styles.itemRow}>
-                      <Text style={styles.itemNumber}>{item.number || '—'}</Text>
-                      <Text style={styles.itemPrice}>
+                    <View key={`${item.number}-${index}`} style={[
+                      styles.itemRow,
+                      liveLandscape && styles.liveItem,
+                      liveLandscape && { width: `${100 / liveColumns}%` },
+                    ]}>
+                      <Text style={[styles.itemNumber, liveLandscape && styles.liveItemNumber]}>{item.number || '—'}</Text>
+                      <Text style={[styles.itemPrice, liveLandscape && styles.liveItemPrice]}>
                         {Number.isFinite(Number(item.price)) && Number(item.price) > 0
                           ? `${formatPrice(item.price)} DH`
                           : '—'}
@@ -231,6 +295,20 @@ export default function ReceiverScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: '#081626' },
+  portraitLiveScreen: { paddingBottom: 10, gap: 10 },
+  portraitLiveHeader: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingHorizontal: 14, paddingVertical: 10, borderRadius: 12,
+    backgroundColor: '#10263b', borderWidth: 1, borderColor: '#1c3a54',
+  },
+  portraitLiveTitle: { color: '#a9c2d8', fontSize: 12, fontWeight: '800', letterSpacing: 1 },
+  portraitLiveBadge: { color: '#74e5ac', fontSize: 18, fontWeight: '900' },
+  portraitLiveDetails: {
+    flex: 1, minHeight: 0, padding: 14, borderRadius: 16,
+    backgroundColor: AppPalette.surface,
+  },
+  portraitLiveScroll: { flex: 1 },
+  portraitLiveEntries: { paddingBottom: 4 },
   scrollContent: { flexGrow: 1, width: '100%', alignItems: 'center', justifyContent: 'center' },
   panel: {
     width: '100%',
@@ -240,6 +318,16 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
   },
   panelLandscape: { flexDirection: 'row', alignItems: 'stretch' },
+  livePanel: { flexDirection: 'row', alignItems: 'stretch', gap: 12 },
+  liveHero: { flex: 0, flexGrow: 0, flexShrink: 0, minHeight: 0, padding: 10, borderRadius: 16 },
+  liveLabel: { fontSize: 11, letterSpacing: 1 },
+  liveSubLabel: { fontSize: 12, marginTop: 3 },
+  liveWord: { fontSize: 34, marginVertical: 4 },
+  liveDetails: { flex: 1, minWidth: 0, padding: 12, borderRadius: 16, justifyContent: 'space-between' },
+  liveGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 0 },
+  liveItem: { paddingHorizontal: 6, paddingVertical: 6, minHeight: 40, gap: 4 },
+  liveItemNumber: { fontSize: 20, flexShrink: 1 },
+  liveItemPrice: { fontSize: 16, flexShrink: 1, textAlign: 'right' },
   hero: {
     flexGrow: 1,
     minHeight: 240,

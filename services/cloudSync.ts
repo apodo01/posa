@@ -201,12 +201,12 @@ class CloudSyncService {
           "postgres_changes",
           { event: "*", schema: "public", table: "agenda_numbers" },
           payload => {
-            const next = payload.new as { date?: string } | null;
+            const next = payload.new as { date?: string; number?: string } | null;
             const previous = payload.old as { date?: string } | null;
             this.notifyAgendaChangeListeners({
               eventType: payload.eventType as AgendaRealtimeChange['eventType'],
               date: next?.date ?? previous?.date,
-              number: next?.number as string | undefined,
+              number: next?.number,
             });
           },
         )
@@ -225,7 +225,10 @@ class CloudSyncService {
             // A normal websocket close is recovered by Realtime's built-in rejoin.
             // Keep the reconnect quiet; the SUBSCRIBED callback above refreshes state.
             if (error?.message === "socket closed: 1000") return;
-            console.error("[CloudSync] Agenda realtime subscription failed:", status, error);
+            // Logging the Error object can trigger React Native's unsymbolicated
+            // stack overlay. Keep the status and message available for diagnosis.
+            const message = error?.message || "No error message provided";
+            console.warn(`[CloudSync] Agenda realtime subscription ${status}: ${message}`);
           }
         });
     }

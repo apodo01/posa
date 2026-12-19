@@ -51,7 +51,7 @@ export default function WebsoketScreen() {
 
   // Polling state for HTTP receiver
   const [lastTimestamp, setLastTimestamp] = useState(0);
-  const [pollingInterval, setPollingInterval] = useState<ReturnType<typeof setTimeout> | null>(null);
+  const isPolling = deviceMode === 'receiver' && transportType === 'http' && isLocalNetworkUrl(serverUrl) && !!pairingToken.trim();
 
   // Subscribe to broadcastService for all received data
   useEffect(() => {
@@ -323,20 +323,9 @@ export default function WebsoketScreen() {
       // Start polling
       poll(); // Initial poll
       const interval = setInterval(poll, 2000); // Poll every 2 seconds
-      setPollingInterval(interval);
-
-      return () => {
-        if (interval) clearInterval(interval);
-        setPollingInterval(null);
-      };
-    } else {
-      // Stop polling if not in receiver mode or HTTP not connected
-      if (pollingInterval) {
-        clearInterval(pollingInterval);
-        setPollingInterval(null);
-      }
+      return () => clearInterval(interval);
     }
-  }, [deviceMode, transportType, serverUrl, lastTimestamp]);
+  }, [deviceMode, transportType, serverUrl, lastTimestamp, pairingToken, channel, getRelayDeviceId]);
 
   // Send device info when connected
   useEffect(() => {
@@ -479,14 +468,6 @@ export default function WebsoketScreen() {
   const getTransportStatus = () => {
     const status = broadcastService.getTransportStatus();
     return status.length > 0 ? status[0] : { type: 'unknown', status: 'unknown' };
-  };
-
-  const getTransportStatusColor = (transport: 'socketio' | 'http' | 'noop') => {
-    const status = getTransportStatus();
-    if (status.type.toLowerCase().includes(transport)) {
-      return status.status === 'connected' ? AppPalette.success : AppPalette.danger;
-    }
-    return AppPalette.mutedText;
   };
 
   const formatTimestamp = (timestamp: number) => {
@@ -641,7 +622,7 @@ export default function WebsoketScreen() {
             </TouchableOpacity>
             {deviceMode === 'receiver' && (
               <Text style={styles.deviceInfo}>
-                Polling Status: {pollingInterval ? 'Active' : 'Inactive'}
+                Polling Status: {isPolling ? 'Active' : 'Inactive'}
               </Text>
             )}
           </View>

@@ -2,6 +2,8 @@ export type PriceDenomination = 2 | 2.5 | 3 | 3.5 | 4 | 5 | 10 | 20 | 50;
 
 export interface TicketNumber {
   number: string;      // The actual ticket number
+  itemIndex: number; // Position of the source item within the ticket
+  coinIndex: number; // Position within the item’s denomination split
   ticketId: string;    // ID of the ticket it belongs to
   price: number;       // Price of this number
   timestamp: Date;     // When it was added

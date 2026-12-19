@@ -4,7 +4,7 @@ import { Alert, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View 
 import { AppPalette } from '@/constants/Colors';
 
 export default function UsersManager() {
-  const [users, setUsers] = useState<Array<{ code: string; permissions?: string[] }>>([]);
+  const [users, setUsers] = useState<{ code: string; permissions?: string[] }[]>([]);
   const [code, setCode] = useState('');
   const [pin, setPin] = useState('');
   const [perms, setPerms] = useState('');
@@ -24,7 +24,13 @@ export default function UsersManager() {
     setUsers(u);
   };
 
-  useEffect(() => { reload(); }, []);
+  useEffect(() => {
+    let active = true;
+    void authStore.syncUsersOnDemand().catch(() => {}).then(() => authStore.listUsers())
+      .then(list => { if (active) setUsers(list); })
+      .catch(error => console.error('Failed to load users:', error));
+    return () => { active = false; };
+  }, []);
  
 
   const onSave = async () => {
@@ -194,8 +200,8 @@ const styles = StyleSheet.create({
   title: { fontSize: 18, fontWeight: '800', marginBottom: 6, color: AppPalette.text },
   subTitle: { marginTop: 16, fontSize: 16, fontWeight: '700', color: AppPalette.text },
   desc: { color: AppPalette.mutedText, marginBottom: 10 },
-  formRow: { flexDirection: 'row', gap: 12 },
-  inputCol: { flex: 1 },
+  formRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  inputCol: { flexGrow: 1, flexBasis: 120, minWidth: 0 },
   inputColFull: { marginTop: 10 },
   label: { fontSize: 12, color: AppPalette.mutedText, marginBottom: 4 },
   input: { borderWidth: 1, borderColor: AppPalette.border, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },

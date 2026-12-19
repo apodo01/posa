@@ -3,6 +3,8 @@ import type { DailyPriceDistribution, TicketNumber } from '../components/PriceDi
 
 const ticketNumber = (number: string): TicketNumber => ({
   number,
+  itemIndex: 0,
+  coinIndex: 0,
   ticketId: `ticket-${number}`,
   price: 2,
   timestamp: new Date(2026, 11, 4),

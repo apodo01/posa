@@ -483,7 +483,7 @@ export default function QrScreen() {
       </View>
 
       {/* Control Buttons - centered in the middle of the page */}
-      <View style={styles.controls}>
+      <View pointerEvents="box-none" style={[styles.controls, orientation === 'landscape' && styles.controlsLandscape]}>
         {/* Toggle Button */}
         <TouchableOpacity
           style={[styles.button, cameraActive ? styles.buttonOff : styles.buttonOn]}
@@ -613,6 +613,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     gap: 15,
+  },
+  controlsLandscape: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    padding: 12,
   },
   button: {
     flexDirection: 'row',

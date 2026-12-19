@@ -10,18 +10,23 @@ import { CloudSync, type AgendaRealtimeChange } from './cloudSync';
 const STORAGE_KEY = 'ra9m_rabee7_numbers';
 const REMOTE_SNAPSHOT_KEY = 'ra9m_rabee7_remote_snapshot_';
 const DIRTY_MONTH_KEY = 'ra9m_rabee7_dirty_month_';
+const PENDING_DATES_KEY = 'ra9m_rabee7_pending_dates_';
 const CLOUD_TIMEOUT_MS = 10000;
 
-// Network calls in this service have no built-in timeout; on a flaky
-// connection they can hang forever and leave callers (agenda screen,
-// daily-list winning number) stuck in a loading state.
+class AgendaTimeoutError extends Error {
+  constructor() {
+    super('Agenda cloud request timed out');
+    this.name = 'AgendaTimeoutError';
+  }
+}
+
+// Release the timer when the request finishes before the deadline.
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('Agenda cloud request timed out')), ms)
-    ),
-  ]);
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new AgendaTimeoutError()), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 class Ra9mRabee7Service {
@@ -29,7 +34,35 @@ class Ra9mRabee7Service {
   private cache: { [key: string]: MonthlyAgenda } = {};
   private revisions = new Map<string, number>();
   private writeQueues = new Map<string, Promise<void>>();
-  private revalidating = new Set<string>();
+  private revalidating = new Map<string, Promise<MonthlyAgenda>>();
+  private localLoads = new Map<string, Promise<MonthlyAgenda>>();
+  private pendingWrites = new Map<string, Promise<void>>();
+  private cloudWrites = new Map<string, Promise<void>>();
+  private retries = new Map<string, { timer: ReturnType<typeof setTimeout> }>();
+  private listeners = new Set<(agenda: MonthlyAgenda) => void>();
+
+  private scheduleRefreshRetry(key: string, month: number, year: number): void {
+    if (this.retries.has(key)) return;
+    const delay = 30000;
+    const timer = setTimeout(() => {
+      this.retries.delete(key);
+      void this.getMonthlyAgenda(month, year, { forceRefresh: true }).catch(error => {
+        console.warn('[Ra9mRabee7Service] Agenda retry failed:', error instanceof Error ? error.message : String(error));
+      });
+    }, delay);
+    this.retries.set(key, { timer });
+  }
+
+  private cancelRefreshRetry(key: string): void {
+    const retry = this.retries.get(key);
+    if (retry) clearTimeout(retry.timer);
+    this.retries.delete(key);
+  }
+
+  subscribe(listener: (agenda: MonthlyAgenda) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
 
   private constructor() {}
 
@@ -66,6 +99,34 @@ class Ra9mRabee7Service {
     return `${DIRTY_MONTH_KEY}${monthKey}`;
   }
 
+  private async pendingDates(key: string): Promise<Set<string> | null> {
+    await this.pendingWrites.get(key);
+    const raw = await AsyncStorage.getItem(`${PENDING_DATES_KEY}${key}`);
+    if (!raw) return null;
+    const dates: unknown = JSON.parse(raw);
+    return Array.isArray(dates) ? new Set(dates.filter((date): date is string => typeof date === 'string')) : null;
+  }
+
+  private writePendingDates(key: string, update: (dates: Set<string> | null) => Set<string>): Promise<void> {
+    const previous = this.pendingWrites.get(key) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(async () => {
+      const storageKey = `${PENDING_DATES_KEY}${key}`;
+      const raw = await AsyncStorage.getItem(storageKey);
+      const dates = raw ? new Set<string>(JSON.parse(raw)) : null;
+      await AsyncStorage.setItem(storageKey, JSON.stringify([...update(dates)]));
+    });
+    this.pendingWrites.set(key, write);
+    void write.finally(() => {
+      if (this.pendingWrites.get(key) === write) this.pendingWrites.delete(key);
+    }).catch(() => {});
+    return write;
+  }
+
+  private async pendingAgenda(key: string, agenda: MonthlyAgenda): Promise<MonthlyAgenda> {
+    const dates = await this.pendingDates(key);
+    return { ...agenda, numbers: dates ? agenda.numbers.filter(n => dates.has(n.date.slice(0, 10))) : agenda.numbers };
+  }
+
   private getSnapshotValue(agenda: MonthlyAgenda): string {
     const contents = [...agenda.numbers]
       .map(number => `${number.date.slice(0, 10)}:${number.number}`)
@@ -91,15 +152,22 @@ class Ra9mRabee7Service {
   }
 
   private async loadLocalAgenda(key: string, month: number, year: number): Promise<MonthlyAgenda> {
-    const cachedAgenda = this.cache[key];
-    if (cachedAgenda) return cachedAgenda;
-
-    const storedData = await AsyncStorage.getItem(`${STORAGE_KEY}_${key}`);
-    const agenda = storedData
-      ? JSON.parse(storedData) as MonthlyAgenda
-      : createEmptyMonthlyAgenda(month, year);
-    this.cache[key] = agenda;
-    return agenda;
+    if (this.cache[key]) return this.cache[key];
+    const pending = this.localLoads.get(key);
+    if (pending) return pending;
+    const load = (async () => {
+      const storedData = await AsyncStorage.getItem(`${STORAGE_KEY}_${key}`);
+      const agenda = storedData
+        ? JSON.parse(storedData) as MonthlyAgenda
+        : createEmptyMonthlyAgenda(month, year);
+      // A missing month is not an initialized empty month.
+      if (storedData) this.cache[key] = agenda;
+      return agenda;
+    })();
+    this.localLoads.set(key, load);
+    try { return await load; } finally {
+      if (this.localLoads.get(key) === load) this.localLoads.delete(key);
+    }
   }
 
   async getMonthlyAgenda(
@@ -110,13 +178,11 @@ class Ra9mRabee7Service {
     const key = this.getMonthKey(month, year);
     const startingRevision = this.getRevision(key);
     let agenda: MonthlyAgenda;
-    let localLoaded = true;
     try {
       agenda = await this.loadLocalAgenda(key, month, year);
     } catch (error) {
       console.error('Error loading monthly agenda:', error);
       agenda = createEmptyMonthlyAgenda(month, year);
-      localLoaded = false;
     }
     if (!Array.isArray(agenda.numbers)) {
       agenda = { ...agenda, numbers: [] };
@@ -126,23 +192,26 @@ class Ra9mRabee7Service {
       AsyncStorage.getItem(this.getSnapshotKey(key)),
       AsyncStorage.getItem(this.getDirtyMonthKey(key)),
     ]);
-    if (!options.forceRefresh && hasRemoteSnapshot === this.getSnapshotValue(agenda) && hasLocalChanges !== '1') {
+    if (!options.forceRefresh && this.cache[key] &&
+        hasRemoteSnapshot === this.getSnapshotValue(agenda) && hasLocalChanges !== '1') {
       return agenda;
     }
 
-    if (options.forceRefresh) {
-      return this.revalidateAgendaWithCloud(key, month, year, agenda, startingRevision, localLoaded);
-    }
+    const refresh = () => {
+      const existing = this.revalidating.get(key);
+      if (existing) return existing;
+      const request = this.revalidateAgendaWithCloud(key, month, year, agenda, startingRevision);
+      this.revalidating.set(key, request);
+      void request.finally(() => {
+        if (this.revalidating.get(key) === request) this.revalidating.delete(key);
+      }).catch(() => {});
+      return request;
+    };
 
-    // Local-first: return the local agenda immediately and revalidate
-    // against the cloud in the background. Realtime changes and the next
-    // fetch pick up anything the merge brings in.
-    if (!this.revalidating.has(key)) {
-      this.revalidating.add(key);
-      void this.revalidateAgendaWithCloud(key, month, year, agenda, startingRevision, localLoaded)
-        .catch(error => console.warn('[Ra9mRabee7Service] Background agenda revalidation failed:', error))
-        .finally(() => this.revalidating.delete(key));
-    }
+    // Bootstrap a missing month once. Existing months are returned locally
+    // while the refresh runs and publishes any changes to local listeners.
+    if (options.forceRefresh || !this.cache[key]) return refresh();
+    void refresh().catch(error => console.warn('[Ra9mRabee7Service] Background agenda refresh failed:', error));
     return agenda;
   }
 
@@ -152,14 +221,15 @@ class Ra9mRabee7Service {
     year: number,
     agenda: MonthlyAgenda,
     startingRevision: number,
-    localLoaded: boolean,
   ): Promise<MonthlyAgenda> {
-    const online = await withTimeout(CloudSync.isOnline(), CLOUD_TIMEOUT_MS).catch(() => false);
+    const online = await withTimeout(CloudSync.isOnline(), CLOUD_TIMEOUT_MS).catch(error => {
+      if (error instanceof AgendaTimeoutError) this.scheduleRefreshRetry(key, month, year);
+      return false;
+    });
     if (!online) {
       // Only cache agendas that came from storage; never cache the
       // empty fallback, or corrupt/missing data would shadow real data.
-      if (localLoaded) this.cache[key] = agenda;
-      return agenda;
+      return this.cache[key] ?? agenda;
     }
 
     let cloudAgenda: MonthlyAgenda;
@@ -167,41 +237,38 @@ class Ra9mRabee7Service {
       cloudAgenda = (await withTimeout(CloudSync.getMonthlyAgenda(month, year), CLOUD_TIMEOUT_MS)) ||
         createEmptyMonthlyAgenda(month, year);
     } catch (error) {
-      console.error('[Ra9mRabee7Service] Failed to fetch monthly agenda from Supabase:', error);
-      if (localLoaded) this.cache[key] = agenda;
-      return agenda;
+      if (error instanceof AgendaTimeoutError) {
+        this.scheduleRefreshRetry(key, month, year);
+      } else {
+        console.warn('[Ra9mRabee7Service] Cloud agenda unavailable:', error instanceof Error ? error.message : String(error));
+      }
+      return this.cache[key] ?? agenda;
     }
+    this.cancelRefreshRetry(key);
 
+    const dirty = await AsyncStorage.getItem(this.getDirtyMonthKey(key)) === '1';
+    const pending = dirty ? await this.pendingDates(key) : null;
     const revisionBeforeMerge = this.getRevision(key);
-    const latestLocalAgenda = this.cache[key] ?? agenda;
-    const baseAgenda = revisionBeforeMerge === startingRevision ? agenda : latestLocalAgenda;
-    const merged = this.mergeAgendas(baseAgenda, cloudAgenda);
+    const baseAgenda = this.cache[key] ?? agenda;
+    const merged = dirty || revisionBeforeMerge !== startingRevision
+      ? this.mergePendingAgenda(cloudAgenda, baseAgenda, pending)
+      : cloudAgenda;
     await this.storeAgenda(key, merged);
     if (this.getRevision(key) !== revisionBeforeMerge) {
       await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
       return this.cache[key] ?? merged;
     }
 
-    if (this.hasUnsyncedNumbers(baseAgenda, cloudAgenda)) {
-      try {
-        const saveRevision = this.getRevision(key);
-        const saved = await withTimeout(CloudSync.saveMonthlyAgenda(merged), CLOUD_TIMEOUT_MS);
-        if (this.getRevision(key) !== saveRevision) {
-          await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
-          return this.cache[key] ?? merged;
-        }
-        await this.storeAgenda(key, saved);
-        await this.markSyncedIfUnchanged(key, saveRevision);
-        if (this.getRevision(key) !== saveRevision) return this.cache[key] ?? saved;
-        return saved;
-      } catch (error) {
-        await AsyncStorage.removeItem(this.getSnapshotKey(key));
-        console.warn('[Ra9mRabee7Service] Agenda is saved locally; cloud sync will retry on a later fetch:', error);
-      }
-    } else {
-      await this.markSyncedIfUnchanged(key, revisionBeforeMerge);
-      if (this.getRevision(key) !== revisionBeforeMerge) return this.cache[key] ?? merged;
+    if (revisionBeforeMerge !== startingRevision) {
+      await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
+      return this.cache[key] ?? merged;
     }
+
+    if (dirty && this.hasUnsyncedNumbers(baseAgenda, cloudAgenda)) {
+      await this.syncAgendaToCloud(key, merged);
+      return this.cache[key] ?? merged;
+    }
+    await this.markSyncedIfUnchanged(key, revisionBeforeMerge);
 
     return merged;
   }
@@ -215,6 +282,12 @@ class Ra9mRabee7Service {
     const month = Number(match[2]);
     const day = Number(match[3]);
     if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+    const dayDate = new Date(year, month - 1, day);
+    if (dayDate.getFullYear() !== year || dayDate.getMonth() !== month - 1 ||
+        dayDate.getDate() !== day) return null;
+    if (change.eventType !== 'DELETE' &&
+        (dayDate.getDay() === 0 || !change.number || !isValidRa9mRabee7Number(change.number))) return null;
 
     const key = this.getMonthKey(month, year);
     const agenda = await this.loadLocalAgenda(key, month, year);
@@ -248,20 +321,15 @@ class Ra9mRabee7Service {
     );
   }
 
-  private mergeAgendas(first: MonthlyAgenda, second: MonthlyAgenda): MonthlyAgenda {
-    const numbersByDate = new Map<string, MonthlyAgenda['numbers'][number]>();
-    for (const number of [...first.numbers, ...second.numbers]) {
-      const dateKey = number.date.slice(0, 10);
-      const current = numbersByDate.get(dateKey);
-      if (!current || (number.timestamp ?? 0) >= (current.timestamp ?? 0)) {
-        numbersByDate.set(dateKey, number);
-      }
+  private mergePendingAgenda(cloud: MonthlyAgenda, local: MonthlyAgenda, pending: Set<string> | null): MonthlyAgenda {
+    const numbers = new Map(cloud.numbers.map(number => [number.date.slice(0, 10), number]));
+    for (const number of local.numbers) {
+      const date = number.date.slice(0, 10);
+      // Older installations only recorded a dirty month, so retain all
+      // local entries until that month has been synchronized.
+      if (!pending || pending.has(date)) numbers.set(date, number);
     }
-    return {
-      month: first.month,
-      year: first.year,
-      numbers: [...numbersByDate.values()].sort((a, b) => a.date.localeCompare(b.date)),
-    };
+    return { ...cloud, numbers: [...numbers.values()].sort((a, b) => a.date.localeCompare(b.date)) };
   }
 
   private async storeAgenda(key: string, agenda: MonthlyAgenda): Promise<void> {
@@ -275,6 +343,10 @@ class Ra9mRabee7Service {
     this.writeQueues.set(key, currentWrite);
     try {
       await currentWrite;
+      for (const listener of this.listeners) {
+        try { listener({ ...agenda, numbers: [...agenda.numbers] }); }
+        catch (error) { console.warn('[Ra9mRabee7Service] Agenda listener failed:', error); }
+      }
     } finally {
       if (this.writeQueues.get(key) === currentWrite) this.writeQueues.delete(key);
     }
@@ -290,24 +362,39 @@ class Ra9mRabee7Service {
       await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
       return;
     }
+    await this.writePendingDates(key, () => new Set());
+    if (this.getRevision(key) !== revision) {
+      await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
+      return;
+    }
     await AsyncStorage.removeItem(this.getDirtyMonthKey(key));
     if (this.getRevision(key) !== revision) {
       await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
     }
   }
 
-  private async syncAgendaToCloud(key: string, agenda: MonthlyAgenda): Promise<void> {
-    try {
-      if (await withTimeout(CloudSync.isOnline(), CLOUD_TIMEOUT_MS).catch(() => false)) {
-        const syncRevision = this.getRevision(key);
-        const savedAgenda = await withTimeout(CloudSync.saveMonthlyAgenda(agenda), CLOUD_TIMEOUT_MS);
-        if (this.getRevision(key) !== syncRevision) return;
-        await this.storeAgenda(key, savedAgenda);
-        await this.markSyncedIfUnchanged(key, syncRevision);
+  private syncAgendaToCloud(key: string, agenda: MonthlyAgenda): Promise<void> {
+    const previous = this.cloudWrites.get(key) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(async () => {
+      try {
+        if (!(await withTimeout(CloudSync.isOnline(), CLOUD_TIMEOUT_MS).catch(() => false))) return;
+        const revision = this.getRevision(key);
+        const latest = this.cache[key] ?? agenda;
+        const outgoing = await this.pendingAgenda(key, latest);
+        await withTimeout(CloudSync.saveMonthlyAgenda(outgoing), CLOUD_TIMEOUT_MS);
+        await this.markSyncedIfUnchanged(key, revision);
+      } catch (error) {
+        if (!(error instanceof AgendaTimeoutError)) {
+          console.warn('[Ra9mRabee7Service] Number saved locally; cloud sync will retry on a later fetch:',
+            error instanceof Error ? error.message : String(error));
+        }
       }
-    } catch (error) {
-      console.warn('[Ra9mRabee7Service] Number saved locally; cloud sync will retry on a later fetch:', error);
-    }
+    });
+    this.cloudWrites.set(key, write);
+    void write.finally(() => {
+      if (this.cloudWrites.get(key) === write) this.cloudWrites.delete(key);
+    }).catch(() => {});
+    return write;
   }
 
   async addNumber(date: Date, number: string): Promise<boolean> {
@@ -316,7 +403,7 @@ class Ra9mRabee7Service {
       console.error('[Ra9mRabee7Service] Only admin 001 can add agenda numbers.');
       return false;
     }
-    if (!Number.isFinite(date.getTime()) || !isValidRa9mRabee7Number(number)) {
+    if (!Number.isFinite(date.getTime()) || date.getDay() === 0 || !isValidRa9mRabee7Number(number)) {
       console.error('[Ra9mRabee7Service] Cannot save an invalid agenda date or number.');
       return false;
     }
@@ -344,8 +431,14 @@ class Ra9mRabee7Service {
       });
       agenda.numbers.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
-      await this.storeAgenda(key, agenda);
+      const wasDirty = await AsyncStorage.getItem(this.getDirtyMonthKey(key)) === '1';
+      await this.writePendingDates(key, dates => {
+        const updated = dates ?? new Set(wasDirty ? agenda.numbers.map(n => n.date.slice(0, 10)) : []);
+        updated.add(dateKey);
+        return updated;
+      });
       await AsyncStorage.setItem(this.getDirtyMonthKey(key), '1');
+      await this.storeAgenda(key, agenda);
       void this.syncAgendaToCloud(key, agenda);
       return true;
     } catch (error) {
@@ -425,6 +518,7 @@ class Ra9mRabee7Service {
 
   async clearMonth(month: number, year: number): Promise<boolean> {
     const key = this.getMonthKey(month, year);
+    this.cancelRefreshRetry(key);
     try {
       await AsyncStorage.removeItem(`${STORAGE_KEY}_${key}`);
       delete this.cache[key];

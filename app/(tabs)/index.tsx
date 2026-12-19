@@ -56,6 +56,59 @@ const ymdToLocalDate = (ymd: string): Date | null => {
   return new Date(y, m - 1, d);
 };
 
+// Generate ESC/POS commands for thermal printer
+const generateESCPOSCommands = (ticket: Ticket): string => {
+  // ESC/POS command constants
+  const ESC = '\x1b';
+  const CUT = '\x1d\x56\x42\x00'; // Full cut
+
+  let commands = '';
+
+  // Initialize printer
+  commands += ESC + '@'; // Initialize
+  commands += ESC + 'a1'; // Center alignment
+
+  // Header
+  commands += '=============================\n';
+  commands += `TICKET: ${ticket.ticketId}\n`;
+  commands += `${formatTicketDate(ticket.date)}${ticket.dateTo ? ` → ${formatTicketDate(ticket.dateTo)} (${countTirageDays(ticket)} jours)` : ''} ${ticket.time}\n`;
+  commands += '=============================\n';
+
+  // Items
+  if (ticket.items && ticket.items.length > 0) {
+    ticket.items.forEach(item => {
+      commands += `${item.number.padStart(8)} ${item.price.toFixed(2).padStart(8)}DH\n`;
+    });
+  } else if (ticket.numbers && ticket.prices) {
+    ticket.numbers.forEach((num, idx) => {
+      const price = ticket.prices[idx] || '0';
+      commands += `${num.padStart(8)} ${price.padStart(8)}DH\n`;
+    });
+  }
+
+  // Total
+  commands += '-----------------------------\n';
+  commands += `TOTAL: ${ticket.total} DH`.padStart(25) + '\n';
+  commands += '=============================\n';
+
+  // Footer
+  commands += `Customer: ${ticket.userName || 'N/A'}\n`;
+  commands += `Code: ${ticket.code || 'N/A'}\n`;
+  commands += `Phone: ${ticket.phone || 'N/A'}\n`;
+  commands += '\n';
+  commands += 'Thank you for your business!\n';
+
+  // Note about QR code (since we can't embed images in text commands easily)
+  commands += '\n[QR Code would be here in image format]\n';
+
+  // Cut paper
+  commands += CUT;
+
+  return commands;
+};
+
+
+
 export default function HomeScreen() {
   // Get current orientation
   const orientation = useOrientation();
@@ -353,7 +406,7 @@ export default function HomeScreen() {
                 onPress: async () => {
                   try {
                     // Generate ESC/POS commands for thermal printer
-                    const escPosCommands = generateESCPOSCommands(printingTicket, imageUri);
+                    const escPosCommands = generateESCPOSCommands(printingTicket);
                     console.log('[ESC/POS] Generated commands for thermal printer');
                     console.log('ESC/POS Commands Preview:');
                     console.log(escPosCommands.substring(0, 200) + '...');
@@ -400,65 +453,13 @@ export default function HomeScreen() {
     handlePrinting();
   }, [printingTicket]);
 
-  // Generate ESC/POS commands for thermal printer
-  const generateESCPOSCommands = (ticket: Ticket, qrImageUri: string): string => {
-    // ESC/POS command constants
-    const ESC = '\x1b';
-    const GS = '\x1d';
-    const CUT = '\x1d\x56\x42\x00'; // Full cut
-
-    let commands = '';
-
-    // Initialize printer
-    commands += ESC + '@'; // Initialize
-    commands += ESC + 'a1'; // Center alignment
-
-    // Header
-    commands += '=============================\n';
-    commands += `TICKET: ${ticket.ticketId}\n`;
-    commands += `${formatTicketDate(ticket.date)}${ticket.dateTo ? ` → ${formatTicketDate(ticket.dateTo)} (${countTirageDays(ticket)} jours)` : ''} ${ticket.time}\n`;
-    commands += '=============================\n';
-
-    // Items
-    if (ticket.items && ticket.items.length > 0) {
-      ticket.items.forEach(item => {
-        commands += `${item.number.padStart(8)} ${item.price.toFixed(2).padStart(8)}DH\n`;
-      });
-    } else if (ticket.numbers && ticket.prices) {
-      ticket.numbers.forEach((num, idx) => {
-        const price = ticket.prices[idx] || '0';
-        commands += `${num.padStart(8)} ${price.padStart(8)}DH\n`;
-      });
-    }
-
-    // Total
-    commands += '-----------------------------\n';
-    commands += `TOTAL: ${ticket.total} DH`.padStart(25) + '\n';
-    commands += '=============================\n';
-
-    // Footer
-    commands += `Customer: ${ticket.userName || 'N/A'}\n`;
-    commands += `Code: ${ticket.code || 'N/A'}\n`;
-    commands += `Phone: ${ticket.phone || 'N/A'}\n`;
-    commands += '\n';
-    commands += 'Thank you for your business!\n';
-
-    // Note about QR code (since we can't embed images in text commands easily)
-    commands += '\n[QR Code would be here in image format]\n';
-
-    // Cut paper
-    commands += CUT;
-
-    return commands;
-  };
-  
   // Check for params to prefill table
   useEffect(() => {
     const doPrefill = async () => {
       // Highest priority: prefillItems (items only, new ticket flow)
       if (prefillItems) {
         try {
-          const parsed = JSON.parse(Array.isArray(prefillItems) ? prefillItems[0] : prefillItems) as Array<{ number: string; price: number }>;
+          const parsed = JSON.parse(Array.isArray(prefillItems) ? prefillItems[0] : prefillItems) as { number: string; price: number }[];
           setPages(buildPagesFromEntries(
             parsed.map(it => ({
               number: (it?.number ?? '').toString(),
@@ -1029,6 +1030,10 @@ const isValidCell = (row: number, col: number) => {
           console.warn('Failed to store QR payload', e);
         }
         resetEntry();
+        // The table's Print button has saved the ticket. Return Receiver to the number
+        // without waiting for the PDF preview or a physical printer.
+        if (liveDebounceRef.current) clearTimeout(liveDebounceRef.current);
+        void broadcastService.publish({ type: 'liveInput', items: [], at: new Date().getTime() });
 
         // Print the ticket using PDF printing
         setPrintingTicket(savedTicket);

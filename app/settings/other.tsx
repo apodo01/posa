@@ -1,9 +1,11 @@
 import DateTimePicker from '@react-native-community/datetimepicker';
 import React, { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, ScrollView, StyleSheet, Switch, Text, TouchableOpacity, View } from 'react-native';
+import { setReceiverFullscreen, useReceiverFullscreen } from '@/services/receiverDisplaySettings';
 import { authStore } from '../../services/auth/store';
 import { useTickets } from '../../hooks/useTickets';
 import { useThermalPrinter } from '../../hooks/useThermalPrinter';
+import PrinterDeviceList from '../../components/PrinterDeviceList';
 import { AppPalette } from '@/constants/Colors';
 
 export default function OtherSettingsScreen() {
@@ -11,10 +13,13 @@ export default function OtherSettingsScreen() {
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [selectedDate, setSelectedDate] = useState(new Date());
   const isAdmin = authStore.getSession().role === 'admin';
+  const receiverFullscreen = useReceiverFullscreen();
   const { fetchTicketsByCode } = useTickets();
 
   // Thermal printer hook
   const {
+    devices,
+    connectToDevice,
     connectedDevice,
     isScanning,
     isConnecting,
@@ -58,6 +63,15 @@ export default function OtherSettingsScreen() {
     }
   };
 
+  const handlePrinterAction = async () => {
+    try {
+      if (connectedDevice) await disconnect();
+      else await scanDevices();
+    } catch (error) {
+      Alert.alert('Printer error', error instanceof Error ? error.message : String(error));
+    }
+  };
+
   return (
     <ScrollView
       style={styles.container}
@@ -66,6 +80,19 @@ export default function OtherSettingsScreen() {
       keyboardDismissMode="on-drag"
       showsVerticalScrollIndicator
     >
+      <View style={styles.receiverSetting}>
+        <View style={styles.receiverSettingText}>
+          <Text style={styles.receiverSettingTitle}>Receiver full screen</Text>
+          <Text style={styles.subtitle}>Hide navigation and the status bar on this device when Receiver is open.</Text>
+        </View>
+        <Switch
+          accessibilityLabel="Receiver full screen"
+          value={receiverFullscreen}
+          onValueChange={value => {
+            void setReceiverFullscreen(value).catch(() => Alert.alert('Settings', 'Could not save this preference.'));
+          }}
+        />
+      </View>
       <View style={styles.buttonContainer}>
         <Text style={styles.fetchDescription}>
           Fetch {isAdmin ? 'tickets' : 'your tickets'} for a selected date.
@@ -144,13 +171,14 @@ export default function OtherSettingsScreen() {
             </View>
             <TouchableOpacity
               style={styles.printerButton}
-              onPress={connectedDevice ? disconnect : scanDevices}
+              onPress={() => { void handlePrinterAction(); }}
               disabled={isScanning || isConnecting}
             >
               <Text style={styles.printerButtonText}>
                 {isScanning ? 'Scanning...' : isConnecting ? 'Connecting...' : connectedDevice ? 'Disconnect' : 'Connect Printer'}
               </Text>
             </TouchableOpacity>
+            {!connectedDevice && <PrinterDeviceList devices={devices} connecting={isConnecting} onConnect={connectToDevice} />}
           </View>
         </View>
       ) : (
@@ -176,6 +204,12 @@ const styles = StyleSheet.create({
     paddingBottom: 24,
   },
   subtitle: { fontSize: 14, color: AppPalette.mutedText },
+  receiverSetting: {
+    flexDirection: 'row', alignItems: 'center', gap: 12, padding: 16, marginBottom: 16,
+    borderRadius: 8, backgroundColor: AppPalette.surface,
+  },
+  receiverSettingText: { flex: 1, gap: 4 },
+  receiverSettingTitle: { fontSize: 16, fontWeight: '700', color: AppPalette.text },
   buttonContainer: {
     marginTop: 4,
     paddingHorizontal: 16,

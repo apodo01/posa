@@ -1,5 +1,5 @@
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Modal, StyleSheet, Text, View } from 'react-native';
 import NumericAuthInput from './NumericAuthInput';
 import { authStore } from '@/services/auth/store';
@@ -8,7 +8,6 @@ import { AppPalette } from '@/constants/Colors';
 // A full-screen overlay that blocks the app until a session is established
 // via numeric-only auth (code + PIN). No changes to existing business logic.
 export default function LockOverlay() {
-  const [visible, setVisible] = useState(true);
   const [phase, setPhase] = useState<'code'|'pin'>('code');
   const [code, setCode] = useState('');
   const [length, setLength] = useState(3); // code length: 3 digits
@@ -22,18 +21,10 @@ export default function LockOverlay() {
     return () => clearInterval(id);
   }, []);
 
-  const session = useMemo(() => authStore.getSession(), [tick]);
-
-  useEffect(() => {
-    // show overlay when no session or locked or expired
-    const shouldShow = session.locked || !session.role;
-    setVisible(shouldShow);
-    if (shouldShow) {
-      setPhase('code');
-      setCode('');
-      setLength(3);
-    }
-  }, [session.locked, session.role]);
+  // The timer refreshes the session snapshot from the external store.
+  void tick;
+  const session = authStore.getSession();
+  const visible = session.locked || !session.role;
 
   const submitCode = async (v: string) => {
     // Accept only digits
@@ -49,7 +40,10 @@ export default function LockOverlay() {
   const submitPin = async (pin: string) => {
     const ok = await authStore.authenticate(code, pin);
     if (ok) {
-      setVisible(false);
+      setPhase('code');
+      setCode('');
+      setLength(3);
+      setTick(t => t + 1);
     }
     return ok;
   };

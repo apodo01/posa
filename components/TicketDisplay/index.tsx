@@ -13,6 +13,8 @@ import ViewShot, { type ViewShotRef } from 'react-native-view-shot';
 import { AppPalette } from '@/constants/Colors';
 import { createTicketQrPayload } from '@/services/qrService';
 
+const TicketQRCode = React.memo(QRCode);
+
 interface TicketDisplayProps {
   ticket: Ticket;
   onModify?: (ticket: Ticket) => void;
@@ -61,22 +63,21 @@ export function TicketDisplay({
     }
   };
 
-  const getGroupedItems = (): GroupedTicketItem[] => {
+  const groupedItems = React.useMemo((): GroupedTicketItem[] => {
     if (ticket.items && ticket.items.length > 0) {
-      const itemsWithNumberPrice = ticket.items.map(item => ({
+      return groupTicketItemsByPrice(ticket.items.map(item => ({
         number: item.number,
         price: Number(item.price),
-      }));
-      return groupTicketItemsByPrice(itemsWithNumberPrice);
+      })));
     }
     const items: TicketItem[] = ticket.numbers.map((num, idx) => ({
       number: num,
       price: Number(ticket.prices[idx] || '0'),
     }));
     return groupTicketItemsByPrice(items);
-  };
+  }, [ticket.items, ticket.numbers, ticket.prices]);
 
-  const groupedItems = getGroupedItems();
+  const qrPayload = React.useMemo(() => createTicketQrPayload(ticket), [ticket]);
 
   const handleModify = () => {
     if (onModify) onModify(ticket);
@@ -101,8 +102,9 @@ export function TicketDisplay({
         <ViewShot
           ref={viewRef}
           options={{ format: 'png', quality: 1, result: 'tmpfile' }}
-          style={styles.ticketImage}
+          style={styles.captureCanvas}
         >
+          <View style={styles.ticketImage}>
           <Text style={styles.dateTime}>
             <Text style={styles.dateBold}>{formatTicketDate(ticket.date)}</Text>
             {ticket.dateTo ? ` → ${formatTicketDate(ticket.dateTo)}` : ''}
@@ -126,16 +128,14 @@ export function TicketDisplay({
           </View>
           <View style={styles.footerRow}>
             <View style={styles.qrContainer}>
-              <QRCode
-                value={createTicketQrPayload(ticket)}
-                size={104}
-              />
+              <TicketQRCode value={qrPayload} size={104} />
             </View>
             <View style={styles.contactContainer}>
               <Text style={styles.contactText}>{ticket.userName || 'Miramar'}</Text>
               <Text style={styles.contactText}>Code: {ticket.code || '001'}</Text>
               <Text style={styles.contactText}>{ticket.phone || '0671902301'}</Text>
             </View>
+          </View>
           </View>
         </ViewShot>
       </TouchableOpacity>
@@ -161,14 +161,18 @@ const styles = StyleSheet.create({
     width: 220,
     alignSelf: 'center',
   },
+  captureCanvas: {
+    width: 220,
+    backgroundColor: '#000000',
+  },
   ticketImage: {
-    backgroundColor: AppPalette.surface,
+    width: '100%',
+    backgroundColor: '#ffffff',
     padding: 6,
-    borderRadius: 6,
+    borderRadius: 9,
+    overflow: 'hidden',
     borderWidth: 1,
     borderColor: AppPalette.borderLight,
-    maxWidth: 220,
-    minWidth: 220,
   },
   dateTime: {
     fontSize: 12,

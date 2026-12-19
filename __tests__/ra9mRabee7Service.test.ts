@@ -114,4 +114,65 @@ describe('Ra9mRabee7Service local agenda persistence', () => {
     );
     setOnline(false);
   });
+  it('publishes locally stored numbers to agenda listeners', async () => {
+    const listener = jest.fn();
+    const unsubscribe = ra9mRabee7Service.subscribe(listener);
+    await ra9mRabee7Service.applyRealtimeChange({
+      eventType: 'INSERT', date: '2027-05-12', number: '321',
+    });
+    expect(storage.setItem).toHaveBeenCalledWith(STORAGE_KEY, expect.stringContaining('"321"'));
+    expect(listener).toHaveBeenCalledWith(expect.objectContaining({
+      month: 5, year: 2027,
+      numbers: [expect.objectContaining({ number: '321' })],
+    }));
+    unsubscribe();
+  });
+
+  it('does not add a number on Sunday', async () => {
+    expect(await ra9mRabee7Service.addNumber(new Date(2027, 4, 16), '321')).toBe(false);
+    expect(await ra9mRabee7Service.applyRealtimeChange({
+      eventType: 'INSERT', date: '2027-05-16', number: '321',
+    })).toBeNull();
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('publishes a cloud refresh after storing it locally', async () => {
+    const listener = jest.fn();
+    const unsubscribe = ra9mRabee7Service.subscribe(listener);
+    cloud.isOnline.mockResolvedValue(true);
+    cloud.getMonthlyAgenda.mockResolvedValue({
+      month: 5, year: 2027,
+      numbers: [{ date: '2027-05-12T00:00:00', number: '456' }],
+    });
+    await ra9mRabee7Service.getMonthlyAgenda(5, 2027, { forceRefresh: true });
+    expect(listener).toHaveBeenCalledWith(expect.objectContaining({
+      numbers: [expect.objectContaining({ number: '456' })],
+    }));
+    unsubscribe();
+  });
+
+  it('keeps timeouts quiet and retries the cloud refresh', async () => {
+    jest.useFakeTimers();
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      cloud.isOnline.mockResolvedValue(true);
+      cloud.getMonthlyAgenda
+        .mockImplementationOnce(() => new Promise(() => {}))
+        .mockResolvedValueOnce({ month: 5, year: 2027, numbers: [
+          { date: '2027-05-12T00:00:00', number: '456' },
+        ] });
+      const request = ra9mRabee7Service.getMonthlyAgenda(5, 2027, { forceRefresh: true });
+      await jest.advanceTimersByTimeAsync(10001);
+      await expect(request).resolves.toEqual(expect.objectContaining({ month: 5 }));
+      expect(errors).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(30001);
+      expect(cloud.getMonthlyAgenda).toHaveBeenCalledTimes(2);
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      await ra9mRabee7Service.clearMonth(5, 2027);
+      errors.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
 });

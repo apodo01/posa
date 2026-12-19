@@ -4,7 +4,9 @@
 
 **Golden rule:** local SQLite stays the source of truth. No phase may introduce a Supabase fetch on page load or a synchronous cloud write in the ticket mutation path.
 
-## Status overview (updated 2026-12-17)
+## Status overview (updated 2026-12-19)
+
+The phases below record the December 17 work. The December 19 follow-up supersedes earlier descriptions of sync acknowledgments, deletion handling and distribution caching.
 
 | Phase | Status | Notes |
 |-------|--------|-------|
@@ -14,7 +16,7 @@
 | 3 — Event payload | ✅ Code done | Awaiting unit test (Phase 6.1 covers it). |
 | 4 — Render perf | ✅ Code done | Awaiting on-device feel check (open history + consulting list, scroll smoothness). |
 | 5 — Conformance sweep | ✅ Done | 5.1 decided: per-user fetch only until admin dashboard exists. 5.2/5.3/5.4 verified clean. |
-| 6 — Tests & regression | ✅ Done | All automated tests pass (41/41); 6.4 + 6.5 verified manually 2026-12-17. |
+| 6 — Tests & regression | 🟡 Follow-up | 44 tests passed on December 19. Live-device verification of the follow-up remains pending. |
 
 ---
 
@@ -43,7 +45,7 @@
 - [x] Subsequent cycles with no changes: queue stays empty — CONFIRMED (`pendingOperations: 0` on sync status update).
 - [ ] Create ticket offline → 1 queued op → exactly 1 edge call on reconnect. *(still to verify)*
 
-**Known limitation:** a ticket edited in the microseconds between the SQLite write and `addToQueue` could be enqueued as `'create'` (upsert `ignoreDuplicates`) and stay stale in cloud until its next edit. Window is effectively unreachable in practice; the `synced` flag guarantees eventual consistency on the next mutation.
+**December 19 follow-up:** Sync cycles are serialized. Acknowledgments remove only the operation sent. SQLite dirty state and deletion markers support recovery if the queue snapshot was not saved. Deletion markers remain after acknowledgment to prevent stale fetch responses from restoring deleted tickets.
 
 ---
 
@@ -56,7 +58,7 @@
 - [x] 2.3 Both `fetchAndStoreTicketsByCode` and `syncAllTicketsFromCloud` now use it (per-row `db.runAsync` loop removed).
 - [x] 2.4 (added during implementation) Dirty-local guard: tickets with `synced = 0` are skipped during cloud upsert so a pending local edit can't be clobbered by an older cloud copy.
 
-**Verification:** fetching 200 tickets = 1 edge call + 1 DB transaction + 1 UI refresh event.
+**Expected behavior:** one fetch, one DB transaction and one UI refresh event. On-device verification remains pending.
 
 ---
 
@@ -77,7 +79,7 @@
 - [x] 4.1 `history.tsx`: `ScrollView`+`map` → `FlatList` with `keyExtractor`, `ListEmptyComponent`, same refresh control.
 - [x] 4.2 `PriceDistribution`: `ticketsById` `Map` via `useMemo`; render loop uses `.get()` (was O(items × tickets) `find`).
 - [x] 4.3 Per-ticket/date `console.log` debug lines removed from the filter + distribution paths.
-- [x] 4.4 Distribution computation moved into `useMemo` (`distributionResult`) keyed on `[userTickets, loading, selectedDate, winningNumber]`; displayed values are **derived** (`distributionResult ?? cloudDistribution ?? initialDistribution`) — no setState-in-effect; cloud save debounced 500 ms. `ticketsForDate` also memoized; pure date helpers moved to module scope.
+- [x] 4.4 Distribution computation uses `useMemo`. The December 19 follow-up removed the separate distribution queue and fallback. `ticketsForDate` is also memoized.
 - [x] 4.5 `splitPrice` BFS extracted to `splitPriceValues` with a module-level `SPLIT_CACHE` (`Map<price, denominations[]>`) — each distinct price computed once.
 
 **Verification:** profile with ~500 tickets — list scrolls smoothly, distribution computes once per data change, not per render.
@@ -89,17 +91,29 @@
 - [x] 5.1 Admin flow — **DECIDED (2026-12-17):** each user fetches only their own tickets for now; admin dashboard is a future feature. Spec §2.1 updated. When the dashboard is built, add a code picker to the fetch UI (repository already supports admin fetching any `code`).
 - [x] 5.2 No bypass write paths — all ticket SQL (`INSERT`/`UPDATE`/`DELETE`/`SELECT`) is confined to `data/ticketRepository.ts`. AsyncStorage `'tickets'` is read only by the one-time `migrateTickets` (read-only migration).
 - [x] 5.3 Delete flows — only path is `history.tsx` → `TicketDisplay.onDelete` → `useTickets.deleteTicket` → `ticketRepository.deleteTicket` (SQLite delete + `'delete'` event + queue op + cloud delete). No bypass deletes found.
-- [x] 5.4 No persisted daily-list store exists — `priceDistributionService` writes to a `SyncQueue` (AsyncStorage) read only as a fallback; the computed distribution always takes precedence. Compliant with spec §2.6 by construction.
+- [x] 5.4 The December 19 follow-up removed the persisted distribution fallback. Daily lists are derived from local tickets.
 
 ---
 
-## Phase 6 — Tests & regression 🟡 MOSTLY DONE
+## Phase 6 — Tests & regression
 
 - [x] 6.1 Unit test: `updateTicket` changing `date` emits event with previous date — `__tests__/ticketRepository.test.ts` ("emits previous date/code on update events").
 - [~] 6.2 Identical number+price deletion — covered **by design** (recompute-from-source + `ticketId`-keyed coins, spec §2.5.1); no direct unit test since `splitPriceValues` is component-internal. The dirty-guard upsert test covers the closest data-loss risk.
 - [x] 6.3 Unit test: sync cycle with all-synced tickets performs zero edge calls — same file ("performs zero cloud calls on a sync cycle when all tickets are synced"). Plus "marks cloud-upserted tickets as synced".
 - [x] 6.4 Manual: airplane-mode create → reconnect → ticket appears in Supabase — VERIFIED 2026-12-17 (absent while offline, synced after reconnect).
 - [x] 6.5 Manual: cold-open history/list shows no Supabase ticket fetch on mount — VERIFIED 2026-12-17 (no `get-tickets` logs).
+
+### December 19 follow-up
+
+- [x] Test that an older acknowledgment leaves a newer edit pending until it is sent.
+- [x] Test that cloud merges cannot restore deleted tickets before or after acknowledgment.
+- [x] Test item persistence and number/price normalization on local reload.
+- [x] Add item and coin indices to generated distribution entries.
+- [x] Run the automated suite. 12 suites and 44 tests passed.
+- [ ] Verify offline edits, deletion and reconnect on a device with a live cloud account.
+- [ ] Verify distribution display and printing with repeated numbers and prices on a device.
+
+The project-wide TypeScript check still reports an existing error in `services/cloudSync.ts` at line 209. This follow-up did not change that file.
 
 **Test infrastructure note:** `__tests__/ticketRepository.test.ts` uses an in-memory fake SQLite + mocked `CloudSync`/`authStore`/`AsyncStorage`. `jest.config.js` gained `forceExit: true` because the repository's 5-min sync `setInterval` keeps a handle open.
 

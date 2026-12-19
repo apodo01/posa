@@ -24,14 +24,44 @@ export type TicketEventListener = (
   previous?: TicketPreviousLocation,
 ) => void;
 
+// Keep the cloud's number/price arrays consistent with the item representation.
+function normalizeTicketItems(ticket: Ticket): Ticket {
+  if (!ticket.items?.length) return ticket;
+  return {
+    ...ticket,
+    numbers: ticket.items.map(item => item.number),
+    prices: ticket.items.map(item => String(item.price)),
+  };
+}
+
 class TicketRepository {
   private syncQueue: SyncQueue<Ticket>;
   private eventListeners: TicketEventListener[] = [];
   private isInitialized = false;
+  private databaseReady: Promise<void>;
+  private localWork: Promise<void> = Promise.resolve();
+  private syncRun: Promise<void> | null = null;
+  private queueRecovered = false;
+
+  // Serialize local mutations, merges and acknowledgments.
+  private withLocalWork<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.localWork.then(work);
+    this.localWork = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private requestSync(): void {
+    const running = this.syncRun;
+    if (running) {
+      void running.then(() => this.syncWithCloud());
+    } else {
+      void this.syncWithCloud();
+    }
+  }
 
   constructor() {
     this.syncQueue = new SyncQueue<Ticket>('tickets_sync_queue');
-    this.initializeDatabase();
+    this.databaseReady = this.initializeDatabase();
   }
 
   private async initializeDatabase(): Promise<void> {
@@ -49,6 +79,8 @@ class TicketRepository {
           total TEXT NOT NULL,
           timestamp INTEGER,
           qr_data TEXT,
+          items TEXT,
+          dirty_type TEXT NOT NULL DEFAULT 'create',
           synced INTEGER NOT NULL DEFAULT 0
         );
       `);
@@ -64,12 +96,20 @@ class TicketRepository {
       } catch {
         // Column already exists
       }
+      for (const column of ["items TEXT", "dirty_type TEXT NOT NULL DEFAULT 'create'"]) {
+        try { await db.execAsync(`ALTER TABLE tickets ADD COLUMN ${column};`); } catch { /* Already present */ }
+      }
+      await db.execAsync(`CREATE TABLE IF NOT EXISTS ticket_deletions (
+        ticket_id TEXT PRIMARY KEY, data TEXT NOT NULL, synced INTEGER NOT NULL DEFAULT 0
+      );`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_ticket_id ON tickets (ticket_id);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_timestamp ON tickets (timestamp);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_code ON tickets (code);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_date ON tickets (date);`);
+      await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_history ON tickets (timestamp DESC, ticket_id DESC);`);
+      await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_code_history ON tickets (code, timestamp DESC, ticket_id DESC);`);
       this.isInitialized = true;
-      await this.initializeSync();
+      void this.initializeSync();
     } catch (error) {
       console.error('Failed to initialize database:', error);
     }
@@ -141,6 +181,20 @@ class TicketRepository {
     }
   }
 
+  /** Read a bounded page for history, ordered consistently across pages. */
+  async getTicketsPage(limit: number, offset: number): Promise<Ticket[]> {
+    await this.databaseReady;
+    if (!this.isInitialized) return [];
+    const session = authStore.getSession();
+    if (!session.code) return [];
+    const count = Math.max(1, Math.floor(limit));
+    const start = Math.max(0, Math.floor(offset));
+    const rows = session.role === 'admin'
+      ? await db.getAllAsync('SELECT * FROM tickets ORDER BY timestamp DESC, ticket_id DESC LIMIT ? OFFSET ?', [count, start])
+      : await db.getAllAsync('SELECT * FROM tickets WHERE code = ? ORDER BY timestamp DESC, ticket_id DESC LIMIT ? OFFSET ?', [session.code, count, start]);
+    return rows.map(row => this.rowToTicket(row));
+  }
+
   /**
    * Get a ticket by ID
    */
@@ -168,6 +222,12 @@ class TicketRepository {
    * Create a new ticket
    */
   async createTicket(ticket: Ticket): Promise<Ticket> {
+    const result = await this.withLocalWork(() => this.createTicketLocal(ticket));
+    this.requestSync();
+    return result;
+  }
+
+  private async createTicketLocal(ticket: Ticket): Promise<Ticket> {
     if (!this.isInitialized) {
       throw new Error('TicketRepository not initialized');
     }
@@ -180,9 +240,12 @@ class TicketRepository {
       // Get current user code from auth store and add it to the ticket
       const session = authStore.getSession();
       const ticketWithUserCode = {
-        ...ticket,
+        ...normalizeTicketItems(ticket),
         code: session.code || ticket.code || '' // Use session code, fallback to existing code, then empty string
       };
+
+      const deletion = await db.getFirstAsync('SELECT ticket_id FROM ticket_deletions WHERE ticket_id = ?', [ticket.ticketId]);
+      if (deletion) throw new Error('Ticket deletion is still pending');
 
       // Check if ticket with this ID already exists
       const existingTicket = await this.getTicketById(ticket.ticketId);
@@ -192,8 +255,8 @@ class TicketRepository {
 
       // Insert into SQLite
       await db.runAsync(
-        `INSERT INTO tickets (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tickets (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, items)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           ticketWithUserCode.ticketId,
           ticketWithUserCode.date,
@@ -206,7 +269,8 @@ class TicketRepository {
           JSON.stringify(ticketWithUserCode.prices),
           ticketWithUserCode.total,
           ticketWithUserCode.timestamp || Date.now(),
-          ticketWithUserCode.qrData || null
+          ticketWithUserCode.qrData || null,
+          ticketWithUserCode.items ? JSON.stringify(ticketWithUserCode.items) : null
         ]
       );
 
@@ -216,19 +280,6 @@ class TicketRepository {
       // Always add to queue for safety
       await this.syncQueue.addToQueue('create', ticket.ticketId, ticketWithUserCode);
 
-      // Try immediate sync if online, without blocking the UI
-      CloudSync.isOnline().then(async (online) => {
-        if (online) {
-          try {
-            await CloudSync.createTicketInCloud(ticketWithUserCode);
-            // If successful, remove from queue
-            await this.syncQueue.removeFromQueue(ticket.ticketId, 'create');
-            await this.markTicketSynced(ticket.ticketId);
-          } catch (error) {
-            console.error('Immediate cloud sync failed, will retry later:', error);
-          }
-        }
-      }).catch(() => {});
 
       return ticketWithUserCode;
     } catch (error) {
@@ -241,6 +292,12 @@ class TicketRepository {
    * Update an existing ticket
    */
   async updateTicket(ticket: Ticket): Promise<Ticket> {
+    const result = await this.withLocalWork(() => this.updateTicketLocal(ticket));
+    this.requestSync();
+    return result;
+  }
+
+  private async updateTicketLocal(ticket: Ticket): Promise<Ticket> {
     if (!this.isInitialized) {
       throw new Error('TicketRepository not initialized');
     }
@@ -259,14 +316,14 @@ class TicketRepository {
       // Ensure the ticket has the correct user code (preserve from existing or use session)
       const session = authStore.getSession();
       const ticketWithUserCode = {
-        ...ticket,
+        ...normalizeTicketItems(ticket),
         code: ticket.code || existingTicket.code || session.code || '' // Preserve existing code, fallback to session
       };
 
       // Update in SQLite (synced = 0 marks it dirty until the cloud push succeeds)
       await db.runAsync(
         `UPDATE tickets SET
-         date = ?, date_to = ?, time = ?, user_name = ?, code = ?, phone = ?, numbers = ?, prices = ?, total = ?, timestamp = ?, qr_data = ?, synced = 0
+         date = ?, date_to = ?, time = ?, user_name = ?, code = ?, phone = ?, numbers = ?, prices = ?, total = ?, timestamp = ?, qr_data = ?, items = ?, dirty_type = CASE WHEN synced = 0 AND dirty_type = 'create' THEN 'create' ELSE 'update' END, synced = 0
          WHERE ticket_id = ?`,
         [
           ticketWithUserCode.date,
@@ -280,6 +337,7 @@ class TicketRepository {
           ticketWithUserCode.total,
           ticketWithUserCode.timestamp || Date.now(),
           ticketWithUserCode.qrData || null,
+          ticketWithUserCode.items ? JSON.stringify(ticketWithUserCode.items) : null,
           ticketWithUserCode.ticketId
         ]
       );
@@ -294,19 +352,6 @@ class TicketRepository {
       // Always add to queue for safety
       await this.syncQueue.addToQueue('update', ticket.ticketId, ticketWithUserCode);
 
-      // Try immediate sync if online, without blocking the UI
-      CloudSync.isOnline().then(async (online) => {
-        if (online) {
-          try {
-            await CloudSync.updateTicketInCloud(ticketWithUserCode);
-            // If successful, remove from queue
-            await this.syncQueue.removeFromQueue(ticket.ticketId, 'update');
-            await this.markTicketSynced(ticket.ticketId);
-          } catch (error) {
-            console.error('Immediate cloud sync failed, will retry later:', error);
-          }
-        }
-      }).catch(() => {});
 
       return ticketWithUserCode;
     } catch (error) {
@@ -319,6 +364,11 @@ class TicketRepository {
    * Delete a ticket
    */
   async deleteTicket(ticketId: string): Promise<void> {
+    await this.withLocalWork(() => this.deleteTicketLocal(ticketId));
+    this.requestSync();
+  }
+
+  private async deleteTicketLocal(ticketId: string): Promise<void> {
     if (!this.isInitialized) {
       throw new Error('TicketRepository not initialized');
     }
@@ -331,7 +381,11 @@ class TicketRepository {
       }
 
       // Delete from SQLite
-      await db.runAsync('DELETE FROM tickets WHERE ticket_id = ?', [ticketId]);
+      await db.withTransactionAsync(async () => {
+        await db.runAsync('INSERT OR REPLACE INTO ticket_deletions (ticket_id, data) VALUES (?, ?)',
+          [ticketId, JSON.stringify(existingTicket)]);
+        await db.runAsync('DELETE FROM tickets WHERE ticket_id = ?', [ticketId]);
+      });
 
       // Emit delete event
       this.emitEvent('delete', existingTicket);
@@ -339,18 +393,6 @@ class TicketRepository {
       // Always add to queue for safety
       await this.syncQueue.addToQueue('delete', ticketId, existingTicket);
 
-      // Try immediate sync if online, without blocking the UI
-      CloudSync.isOnline().then(async (online) => {
-        if (online) {
-          try {
-            await CloudSync.deleteTicketInCloud(ticketId);
-            // If successful, remove from queue
-            await this.syncQueue.removeFromQueue(ticketId, 'delete');
-          } catch (error) {
-            console.error('Immediate cloud sync failed, will retry later:', error);
-          }
-        }
-      }).catch(() => {});
     } catch (error) {
       console.error('Failed to delete ticket:', error);
       throw error;
@@ -361,100 +403,106 @@ class TicketRepository {
    * Mark a ticket as acknowledged by the cloud
    */
   private async markTicketSynced(ticketId: string): Promise<void> {
-    try {
-      await db.runAsync('UPDATE tickets SET synced = 1 WHERE ticket_id = ?', [ticketId]);
-    } catch (error) {
-      console.error(`Failed to mark ticket ${ticketId} as synced:`, error);
+    await db.runAsync('UPDATE tickets SET synced = 1 WHERE ticket_id = ?', [ticketId]);
+  }
+
+  async syncWithCloud(): Promise<void> {
+    if (this.syncRun) return this.syncRun;
+    const run = this.performSync();
+    this.syncRun = run;
+    try { await run; } finally {
+      if (this.syncRun === run) this.syncRun = null;
     }
   }
 
-  /**
-   * Synchronize with cloud
-   */
-  async syncWithCloud(): Promise<void> {
+  private async performSync(): Promise<void> {
     try {
       await this.syncQueue.waitUntilLoaded();
-
-      // Check if user is logged in
       const session = authStore.getSession();
-      if (!session.code) {
-        console.log('User not logged in, skipping cloud sync');
-        return;
-      }
+      if (!session.code) return;
 
-      // Enqueue only local tickets the cloud has never acknowledged.
-      // Tickets already queued keep their pending operation; synced tickets are skipped entirely.
-      const dirtyRows = await db.getAllAsync('SELECT * FROM tickets WHERE synced = 0');
-      const queuedOperations = this.syncQueue.getQueue();
-      for (const row of dirtyRows) {
-        const ticket = this.rowToTicket(row);
-        if (!queuedOperations.some(operation => operation.id === ticket.ticketId)) {
-          await this.syncQueue.addToQueue('create', ticket.ticketId, ticket);
-        }
-      }
-
-      // Update sync status
-      await this.updateSyncStatus(false);
-
-      // Single connectivity check per cycle instead of one per operation
-      if (!(await CloudSync.isOnline())) {
-        console.log('[TicketSync] Offline, leaving queue pending');
-        return;
-      }
-
-      // Process queue with bounded concurrency
-      const queue = this.syncQueue.getQueue();
-      const MAX_CONCURRENT_SYNCS = 3;
-      let nextIndex = 0;
-
-      const worker = async () => {
-        while (nextIndex < queue.length) {
-          const op = queue[nextIndex++];
-          if (session.role !== 'admin' && op.data?.code !== session.code) {
-            console.warn(
-              `[TicketSync] Leaving ${op.type} operation for ${op.id} queued until its owner signs in`,
-            );
-            continue;
+      await this.withLocalWork(async () => {
+        if (!this.queueRecovered) {
+          // A previous run may have committed its acknowledgment before the
+          // debounced queue snapshot reached storage.
+          for (const op of this.syncQueue.getQueue()) {
+            const deletion = await db.getFirstAsync<{ synced: number }>(
+              'SELECT synced FROM ticket_deletions WHERE ticket_id = ?', [op.id]);
+            const ticket = await db.getFirstAsync<{ synced: number }>(
+              'SELECT synced FROM tickets WHERE ticket_id = ?', [op.id]);
+            if (deletion?.synced === 1 || (!deletion && ticket?.synced === 1)) {
+              await this.syncQueue.removeIfCurrent(op);
+            }
           }
+          this.queueRecovered = true;
+        }
+        const dirtyRows = await db.getAllAsync<any>('SELECT * FROM tickets WHERE synced = 0');
+        const deletions = await db.getAllAsync<any>('SELECT * FROM ticket_deletions WHERE synced = 0');
+        for (const row of deletions) {
+          if (!this.syncQueue.getQueue().some(op => op.id === row.ticket_id && op.type === 'delete')) {
+            await this.syncQueue.addToQueue('delete', row.ticket_id, JSON.parse(row.data));
+          }
+        }
+        for (const row of dirtyRows) {
+          const ticket = this.rowToTicket(row);
+          const pending = this.syncQueue.getQueue().filter(op => op.id === row.ticket_id);
+          const last = pending[pending.length - 1];
+          const fingerprint = (t: Ticket) => JSON.stringify([
+            t.date, t.dateTo || null, t.time, t.userName, t.code || null, t.phone || null,
+            t.numbers, t.prices, t.items || null, t.total, t.qrData || null,
+          ]);
+          if (!last || (last.type !== 'delete' && last.data && fingerprint(last.data) !== fingerprint(ticket))) {
+            const type = pending.some(op => op.type === 'create') ? 'update'
+              : row.dirty_type === 'update' ? 'update' : 'create';
+            await this.syncQueue.addToQueue(type, row.ticket_id, ticket);
+          }
+        }
+      });
+      if (!(await CloudSync.isOnline())) return;
 
-          try {
-            if (!op.data && op.type !== 'delete') {
-              console.error(`Operation ${op.type} for ${op.id} has no data, skipping`);
-              await this.syncQueue.removeFromQueue(op.id, op.type);
-              continue;
+      const queue = this.syncQueue.getQueue();
+      const ids = [...new Set(queue.map(op => op.id))];
+      let nextIndex = 0;
+      const worker = async () => {
+        while (nextIndex < ids.length) {
+          const id = ids[nextIndex++];
+          for (const op of queue.filter(item => item.id === id)) {
+            if (!this.syncQueue.isCurrent(op)) continue;
+            if (session.role !== 'admin' && op.data?.code !== session.code) continue;
+            try {
+              if (op.type === 'create') await CloudSync.createTicketInCloud(op.data as Ticket);
+              else if (op.type === 'update') await CloudSync.updateTicketInCloud(op.data as Ticket);
+              else await CloudSync.deleteTicketInCloud(id);
+
+              await this.withLocalWork(async () => {
+                if (!(await this.syncQueue.removeIfCurrent(op))) return;
+                          const hasPending = this.syncQueue.getQueue().some(item => item.id === id);
+                if (op.type === 'create' && hasPending) {
+                  await db.runAsync("UPDATE tickets SET dirty_type = 'update' WHERE ticket_id = ?", [id]);
+                }
+                if (!hasPending) {
+                  if (op.type === 'delete') {
+                    // Keep the marker so a cloud fetch started before deletion
+                    // cannot restore an older copy after the acknowledgment.
+                    await db.runAsync('UPDATE ticket_deletions SET synced = 1 WHERE ticket_id = ?', [id]);
+                  } else {
+                    await this.markTicketSynced(id);
+                  }
+                }
+              });
+            } catch (error) {
+              console.error(`Failed to sync ${op.type} for ${id}:`, error);
+              // Preserve ordering for this ticket until the next attempt.
+              break;
             }
-            switch (op.type) {
-              case 'create':
-                await CloudSync.createTicketInCloud(op.data as Ticket);
-                break;
-              case 'update':
-                await CloudSync.updateTicketInCloud(op.data as Ticket);
-                break;
-              case 'delete':
-                await CloudSync.deleteTicketInCloud(op.id);
-                break;
-            }
-            await this.syncQueue.removeFromQueue(op.id, op.type);
-            if (op.type !== 'delete') {
-              await this.markTicketSynced(op.id);
-            }
-          } catch (error) {
-            console.error(`Failed to sync operation ${op.type} for ${op.id}:`, error);
           }
         }
       };
-
-      await Promise.all(
-        Array.from({ length: Math.min(MAX_CONCURRENT_SYNCS, queue.length) }, () => worker()),
-      );
+      await Promise.all(Array.from({ length: Math.min(3, ids.length) }, () => worker()));
       await this.syncQueue.flushQueue();
-
-      // Update sync status
-      const isQueueEmpty = this.syncQueue.getQueue().length === 0;
-      await this.updateSyncStatus(isQueueEmpty);
+      await this.updateSyncStatus(this.syncQueue.getQueue().length === 0);
     } catch (error) {
       console.error('Failed to sync with cloud:', error);
-      await this.updateSyncStatus(false);
     }
   }
 
@@ -565,6 +613,7 @@ class TicketRepository {
       total: row.total,
       timestamp: row.timestamp,
       qrData: row.qr_data || undefined,
+      items: row.items ? JSON.parse(row.items) : undefined,
     };
   }
 
@@ -595,6 +644,10 @@ class TicketRepository {
    *   the cloud copy must not clobber a pending local change.
    */
   async upsertTicketsFromCloud(tickets: Ticket[]): Promise<number> {
+    return this.withLocalWork(() => this.upsertTicketsFromCloudLocal(tickets));
+  }
+
+  private async upsertTicketsFromCloudLocal(tickets: Ticket[]): Promise<number> {
     if (!this.isInitialized) {
       throw new Error('TicketRepository not initialized');
     }
@@ -603,15 +656,18 @@ class TicketRepository {
     try {
       const dirtyRows = await db.getAllAsync('SELECT ticket_id FROM tickets WHERE synced = 0');
       const dirtyIds = new Set(dirtyRows.map((row: any) => row.ticket_id as string));
+      const deletedRows = await db.getAllAsync<any>('SELECT ticket_id FROM ticket_deletions');
+      for (const row of deletedRows) dirtyIds.add(row.ticket_id);
 
       let stored = 0;
       await db.withTransactionAsync(async () => {
-        for (const ticket of tickets) {
+        for (const source of tickets) {
+          const ticket = normalizeTicketItems(source);
           if (dirtyIds.has(ticket.ticketId)) continue;
           await db.runAsync(
             `INSERT OR REPLACE INTO tickets
-             (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, synced)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+             (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, items, synced)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
             [
               ticket.ticketId,
               ticket.date || '',
@@ -625,6 +681,7 @@ class TicketRepository {
               ticket.total || '0.00',
               ticket.timestamp || Date.now(),
               ticket.qrData || null,
+              ticket.items ? JSON.stringify(ticket.items) : null,
             ]
           );
           stored++;
@@ -715,9 +772,10 @@ class TicketRepository {
       for (const t of list) {
         if (t && typeof t === 'object' && typeof t.ticketId === 'string') {
           try {
+            const ticket = normalizeTicketItems(t as Ticket);
             await db.runAsync(
-              `INSERT OR REPLACE INTO tickets (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              `INSERT OR REPLACE INTO tickets (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, items)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               [
                 t.ticketId,
                 t.date || getLocalDateString(new Date()),
@@ -726,11 +784,12 @@ class TicketRepository {
                 t.userName || '',
                 t.code || null,
                 t.phone || null,
-                JSON.stringify(t.numbers || []),
-                JSON.stringify(t.prices || []),
+                JSON.stringify(ticket.numbers || []),
+                JSON.stringify(ticket.prices || []),
                 t.total || '0.00',
                 t.timestamp || Date.now(),
-                t.qrData || null
+                t.qrData || null,
+                ticket.items ? JSON.stringify(ticket.items) : null
               ]
             );
             migrated++;

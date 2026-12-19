@@ -1,6 +1,5 @@
 import { agendaService } from '@/services/agendaService';
 import { authStore } from '@/services/auth/store';
-import { CloudSync } from '@/services/cloudSync';
 import { useOrientation } from '@/hooks/useOrientation';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -9,8 +8,8 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  ActivityIndicator,
   TouchableOpacity,
-  useWindowDimensions,
   View,
 } from 'react-native';
 import { Ra9mRabee7, isValidRa9mRabee7Number } from '../models/Ra9mRabee7';
@@ -60,16 +59,17 @@ interface MonthlyAgendaProps {
 
 const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
   const orientation = useOrientation();
-  const { width } = useWindowDimensions();
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
   const [numbers, setNumbers] = useState<Ra9mRabee7[]>([]);
+  const [loadedMonth, setLoadedMonth] = useState<string | null>(null);
+  const monthKey = `${currentMonth.getFullYear()}-${currentMonth.getMonth() + 1}`;
+  const loadingMonth = loadedMonth !== monthKey;
   const [inputNumber, setInputNumber] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [sessionCode, setSessionCode] = useState(authStore.getSession().code);
   const isAdmin = sessionCode === '001';
   const isLandscape = orientation === 'landscape';
-  const isWideLandscape = orientation === 'landscape' && width > 800;
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -92,36 +92,27 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
 
   useEffect(() => {
     let active = true;
-    const refreshNumbers = () => {
-      fetchNumbers().then(agenda => {
-        if (active) setNumbers(agenda.numbers);
-      }).catch(error => {
-        console.error('[MonthlyAgenda] Failed to load agenda numbers:', error);
-      });
-    };
-    refreshNumbers();
-    const unsubscribe = CloudSync.subscribeToAgendaChanges(change => {
-      if (!change?.date) return;
-      const match = change.date.match(/^(\d{4})-(\d{2})/);
-      if (!match || Number(match[1]) !== currentMonth.getFullYear() || Number(match[2]) !== currentMonth.getMonth() + 1) {
-        return;
-      }
-      const dateKey = change.date.slice(0, 10);
-      setNumbers(current => {
-        const updated = current.filter(number => number.date.slice(0, 10) !== dateKey);
-        if (change.eventType !== 'DELETE' && change.number) {
-          updated.push({ date: `${dateKey}T00:00:00`, number: change.number });
-          updated.sort((a, b) => a.date.localeCompare(b.date));
-        }
-        return updated;
-      });
+    let receivedUpdate = false;
+    const month = currentMonth.getMonth() + 1;
+    const year = currentMonth.getFullYear();
+    const unsubscribe = ra9mRabee7Service.subscribe(agenda => {
+      if (!active || agenda.month !== month || agenda.year !== year) return;
+      receivedUpdate = true;
+      setNumbers(agenda.numbers);
+      setLoadedMonth(monthKey);
     });
-
+    void fetchNumbers().then(agenda => {
+      if (active && !receivedUpdate) setNumbers(agenda.numbers);
+    }).catch(error => {
+      console.error('[MonthlyAgenda] Failed to load agenda numbers:', error);
+    }).finally(() => {
+      if (active) setLoadedMonth(monthKey);
+    });
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [fetchNumbers]);
+  }, [fetchNumbers, currentMonth, monthKey]);
 
   const getDaysInMonth = (date: Date) => {
     const year = date.getFullYear();
@@ -132,7 +123,7 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
   };
 
   const handleDayPress = (date: Date) => {
-    if (!isAdmin || date > new Date()) return;
+    if (!isAdmin || date.getDay() === 0 || date > new Date()) return;
     setSelectedDate(date);
     setInputNumber('');
   };
@@ -171,11 +162,6 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
       selectedDate.getMonth(),
       selectedDate.getDate()
     );
-    const dateKey = [
-      normalizedDate.getFullYear(),
-      String(normalizedDate.getMonth() + 1).padStart(2, '0'),
-      String(normalizedDate.getDate()).padStart(2, '0'),
-    ].join('-');
 
     setIsSaving(true);
     try {
@@ -185,19 +171,9 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
         return;
       }
 
-      setNumbers(currentNumbers => [
-        ...currentNumbers.filter(number => number.date.slice(0, 10) !== dateKey),
-        { date: `${dateKey}T00:00:00`, number: inputNumber },
-      ]);
       onNumberAdded?.(selectedDate.toISOString(), inputNumber);
       setSelectedDate(null);
       setInputNumber('');
-
-      void fetchNumbers().then(agenda => {
-        setNumbers(agenda.numbers);
-      }).catch(error => {
-        console.error('[MonthlyAgenda] Failed to refresh numbers after saving:', error);
-      });
     } catch (error) {
       console.error('[MonthlyAgenda] Failed to save agenda number:', error);
       Alert.alert('Error', 'Failed to save the number locally. Please try again.');
@@ -258,6 +234,7 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
 
   const changeMonth = (increment: number) => {
     const newDate = new Date(currentMonth);
+    newDate.setDate(1);
     newDate.setMonth(newDate.getMonth() + increment);
     setCurrentMonth(newDate);
   };
@@ -278,6 +255,7 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
   return (
     <ScrollView
       style={[styles.container, isLandscape && styles.containerLandscape]}
+      contentContainerStyle={styles.scrollContent}
       keyboardShouldPersistTaps="handled"
     >
       <View style={[styles.header, isLandscape && styles.headerLandscape]}>
@@ -299,7 +277,7 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
       </View>
 
       <View style={[styles.calendar, isLandscape && styles.calendarLandscape]}>
-        {renderCalendar()}
+        {loadingMonth ? <ActivityIndicator /> : renderCalendar()}
       </View>
 
       {isAdmin && selectedDate && (
@@ -361,7 +339,10 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
 };
 
 const styles = StyleSheet.create({
+  scrollContent: { alignItems: 'center' },
   searchContainer: {
+    width: '100%',
+    maxWidth: 720,
     padding: 15,
     backgroundColor: AppPalette.surface,
     borderTopWidth: 1,
@@ -401,6 +382,8 @@ const styles = StyleSheet.create({
     backgroundColor: AppPalette.background,
   },
   header: {
+    width: '100%',
+    maxWidth: 720,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
@@ -426,6 +409,9 @@ const styles = StyleSheet.create({
     color: AppPalette.primary,
   },
   weekDays: {
+    width: '100%',
+    maxWidth: 720,
+    paddingHorizontal: 15,
     flexDirection: 'row',
     backgroundColor: AppPalette.surface,
     paddingVertical: 15,
@@ -435,12 +421,14 @@ const styles = StyleSheet.create({
   weekDay: {
     flex: 1,
     textAlign: 'center',
-    padding: 10,
+    paddingVertical: 6,
     color: AppPalette.mutedText,
-    fontSize: 14,
+    fontSize: 12,
     fontWeight: '600',
   },
   calendar: {
+    width: '100%',
+    maxWidth: 720,
     padding: 15,
     backgroundColor: AppPalette.surface,
   },
@@ -459,7 +447,7 @@ const styles = StyleSheet.create({
     margin: 2,
     padding: 4,
     backgroundColor: AppPalette.surface,
-    minHeight: 60,
+    minHeight: 44,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 1 },
     shadowOpacity: 0.1,
@@ -497,6 +485,8 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   inputContainer: {
+    width: '100%',
+    maxWidth: 720,
     padding: 20,
     backgroundColor: AppPalette.surface,
     borderTopWidth: 1,
@@ -546,7 +536,6 @@ const styles = StyleSheet.create({
   containerLandscape: {
     flex: 1,
     backgroundColor: AppPalette.background,
-    paddingHorizontal: 16,
   },
   headerLandscape: {
     flexDirection: 'row',
@@ -574,6 +563,7 @@ const styles = StyleSheet.create({
     color: AppPalette.primary,
   },
   weekDaysLandscape: {
+    paddingHorizontal: 12,
     flexDirection: 'row',
     backgroundColor: AppPalette.surface,
     paddingVertical: 12,
@@ -583,9 +573,9 @@ const styles = StyleSheet.create({
   weekDayLandscape: {
     flex: 1,
     textAlign: 'center',
-    padding: 8,
+    paddingVertical: 6,
     color: AppPalette.mutedText,
-    fontSize: 15,
+    fontSize: 13,
     fontWeight: '600',
   },
   calendarLandscape: {

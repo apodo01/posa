@@ -55,13 +55,13 @@ export default function NumericAuthInput({ label, length, onSubmit, mask = true 
     <View style={styles.wrap}>
       {!!label && <Text style={styles.label}>{label}</Text>}
       <View style={[styles.display, shake && styles.shake]}>
-        <Text style={styles.displayText}>{busy ? 'Checking…' : display}</Text>
+        <Text style={styles.displayText} numberOfLines={1} adjustsFontSizeToFit>{busy ? 'Checking…' : display}</Text>
       </View>
       <View style={styles.grid}>
         {keys.slice(0,9).map(k => (
           <Key key={k} text={k} onPress={() => press(k)} />
         ))}
-        <View style={{ width: 80 }} />
+        <View style={styles.spacer} />
         <Key text={'0'} onPress={() => press('0')} />
         <Key text={'⌫'} onPress={backspace} />
       </View>
@@ -81,10 +81,11 @@ function Key({ text, onPress }: { text: string; onPress: () => void }) {
 const styles = StyleSheet.create({
   wrap: { alignItems: 'center', width: '100%' },
   label: { fontSize: 16, marginBottom: 8, color: AppPalette.text },
-  display: { paddingVertical: 12, paddingHorizontal: 24, borderWidth: 1, borderColor: AppPalette.border, borderRadius: 8, marginBottom: 12, minWidth: 220, alignItems: 'center' },
+  display: { paddingVertical: 12, paddingHorizontal: 24, borderWidth: 1, borderColor: AppPalette.border, borderRadius: 8, marginBottom: 12, width: '90%', maxWidth: 260, alignItems: 'center' },
   displayText: { fontSize: 28, letterSpacing: 6 },
-  grid: { width: 260, flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'center' },
-  key: { width: 80, height: 56, backgroundColor: AppPalette.surface, borderRadius: 8, borderWidth: 1, borderColor: AppPalette.border, alignItems: 'center', justifyContent: 'center' },
+  grid: { width: '100%', maxWidth: 260, flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center' },
+  spacer: { width: '29%' },
+  key: { width: '29%', minHeight: 48, height: 56, backgroundColor: AppPalette.surface, borderRadius: 8, borderWidth: 1, borderColor: AppPalette.border, alignItems: 'center', justifyContent: 'center' },
   keyText: { fontSize: 22, color: AppPalette.text },
   clear: { marginTop: 8 },
   clearText: { color: AppPalette.mutedText },
