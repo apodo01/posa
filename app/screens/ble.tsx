@@ -2,10 +2,13 @@ import React, { useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  NativeModules,
+  PermissionsAndroid,
+  Platform,
   StyleSheet,
   Text,
   TouchableOpacity,
-  View
+  View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import PeripheralList from '../../components/PeripheralList';
@@ -18,6 +21,26 @@ interface Peripheral {
   id: string;
 }
 
+type BlePrinterModule = typeof import('@poriyaalar/react-native-thermal-receipt-printer').BLEPrinter;
+
+function getBlePrinter(): BlePrinterModule {
+  if (Platform.OS === 'web' || !NativeModules.RNBLEPrinter) {
+    throw new Error('Bluetooth printing is unavailable in this app build. Use a native build with the printer module installed.');
+  }
+  return require('@poriyaalar/react-native-thermal-receipt-printer').BLEPrinter as BlePrinterModule;
+}
+
+async function requestBlePermissions(): Promise<void> {
+  if (Platform.OS !== 'android') return;
+  const permissions = Number(Platform.Version) >= 31
+    ? [PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN, PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT]
+    : [PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION];
+  const results = await PermissionsAndroid.requestMultiple(permissions);
+  if (permissions.some(permission => results[permission] !== PermissionsAndroid.RESULTS.GRANTED)) {
+    throw new Error('Bluetooth permission was denied.');
+  }
+}
+
 export default function BleScreen() {
   const [devices, setDevices] = useState<Peripheral[]>([]);
   const [connectedDevice, setConnectedDevice] = useState<Peripheral | null>(null);
@@ -27,32 +50,25 @@ export default function BleScreen() {
   const startScan = async () => {
     setIsScanning(true);
     try {
-      // Best-effort thermal receipt printer / BLE discovery
-      let discovered: Peripheral[] = [];
-      try {
-        const { BLEPrinter: RNPrinter } = await import('@poriyaalar/react-native-thermal-receipt-printer');
-        if (RNPrinter && typeof RNPrinter.getDeviceList === 'function') {
-          await RNPrinter.init();
-          const list = await RNPrinter.getDeviceList();
-          if (Array.isArray(list)) {
-            discovered = list.map((d: any) => ({
-              id: d.inner_mac_address || d.address || String(Math.random()),
-              name: d.device_name || 'Bluetooth Device',
-              localName: d.device_name,
-              rssi: -50,
-            }));
-          }
-        }
-      } catch (nativeErr) {
-        console.warn('[BLE] Native BLE printer scan fallback:', nativeErr);
-      }
+      const printer = getBlePrinter();
+      await requestBlePermissions();
+      await printer.init();
+      const list = await printer.getDeviceList();
+      const discovered: Peripheral[] = Array.isArray(list)
+        ? list.map((d: any) => ({
+            id: d.inner_mac_address || d.address || String(Math.random()),
+            name: d.device_name || 'Bluetooth Device',
+            localName: d.device_name,
+            rssi: -50,
+          }))
+        : [];
 
       setDevices(discovered);
       if (discovered.length === 0) {
         Alert.alert('Scan Complete', 'No nearby Bluetooth devices found. Ensure Bluetooth and Location permissions are granted.');
       }
     } catch (err) {
-      console.error('[BLE] Scan error:', err);
+      console.warn('[BLE] Scan failed:', err);
       Alert.alert('Scan Failed', err instanceof Error ? err.message : 'Failed to scan for Bluetooth devices');
     } finally {
       setIsScanning(false);
@@ -62,8 +78,9 @@ export default function BleScreen() {
   const handleConnect = async (device: Peripheral) => {
     setIsConnecting(true);
     try {
-      const { BLEPrinter } = await import('@poriyaalar/react-native-thermal-receipt-printer');
-      await BLEPrinter.connectPrinter(device.id);
+      const printer = getBlePrinter();
+      await requestBlePermissions();
+      await printer.connectPrinter(device.id);
       setConnectedDevice(device);
       Alert.alert('Connected', `Successfully connected to ${device.name || device.id}`);
     } catch (err) {
@@ -76,9 +93,9 @@ export default function BleScreen() {
 
   const handleDisconnect = async () => {
     try {
-      const { BLEPrinter: RNPrinter } = await import('@poriyaalar/react-native-thermal-receipt-printer');
-      if (RNPrinter && typeof RNPrinter.closeConn === 'function') {
-        await RNPrinter.closeConn();
+      const printer = getBlePrinter();
+      if (typeof printer.closeConn === 'function') {
+        await printer.closeConn();
       }
     } catch (e) {
       console.warn('[BLE] Disconnect notice:', e);

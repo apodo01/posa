@@ -1,16 +1,31 @@
 import React, { useState } from 'react';
-import { Alert, ActivityIndicator, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import {
+  Alert,
+  ActivityIndicator,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
 import { useThermalPrinter } from '@/hooks/useThermalPrinter';
 import PrinterDeviceList from '@/components/PrinterDeviceList';
 import { AppPalette } from '@/constants/Colors';
 
+type PrinterMode = 'ble' | 'net';
+
 export default function PrinterSettingsScreen() {
   const [isLoading, setIsLoading] = useState(false);
+  const [mode, setMode] = useState<PrinterMode>('ble');
+  const [printerHost, setPrinterHost] = useState('');
+  const [printerPort, setPrinterPort] = useState('9100');
 
   // Thermal printer hook
   const {
     devices,
     connectToDevice,
+    connectToNetworkPrinter,
     connectedDevice,
     isScanning,
     isConnecting,
@@ -30,15 +45,23 @@ export default function PrinterSettingsScreen() {
       } finally {
         setIsLoading(false);
       }
-    } else {
-      setIsLoading(true);
-      try {
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      if (mode === 'net') {
+        const parsedPort = Number(printerPort.trim() || '9100');
+        await connectToNetworkPrinter(printerHost, parsedPort);
+        Alert.alert('Success', `Connected to LAN printer ${printerHost.trim()}:${parsedPort}`);
+      } else {
         await scanDevices();
-      } catch (error) {
-        Alert.alert('Error', 'Failed to scan for printers: ' + (error instanceof Error ? error.message : String(error)));
-      } finally {
-        setIsLoading(false);
       }
+    } catch (error) {
+      const action = mode === 'net' ? 'connect to printer' : 'scan for printers';
+      Alert.alert('Error', `Failed to ${action}: ` + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -88,6 +111,56 @@ export default function PrinterSettingsScreen() {
         </Text>
       </View>
 
+      {!connectedDevice && (
+        <View style={styles.modeSelector}>
+          <TouchableOpacity
+            style={[styles.modeOption, mode === 'ble' && styles.modeOptionActive]}
+            onPress={() => setMode('ble')}
+          >
+            <Text style={[styles.modeOptionText, mode === 'ble' && styles.modeOptionTextActive]}>
+              Bluetooth
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.modeOption, mode === 'net' && styles.modeOptionActive]}
+            onPress={() => setMode('net')}
+          >
+            <Text style={[styles.modeOptionText, mode === 'net' && styles.modeOptionTextActive]}>
+              Local IP (LAN)
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {!connectedDevice && mode === 'net' && (
+        <View style={styles.netConfigContainer}>
+          <View style={styles.fieldGroup}>
+            <Text style={styles.fieldLabel}>Printer IP Address</Text>
+            <TextInput
+              style={styles.input}
+              value={printerHost}
+              onChangeText={setPrinterHost}
+              placeholder="192.168.1.50"
+              placeholderTextColor={AppPalette.mutedText}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="numbers-and-punctuation"
+            />
+          </View>
+          <View style={styles.fieldGroup}>
+            <Text style={styles.fieldLabel}>Port</Text>
+            <TextInput
+              style={styles.input}
+              value={printerPort}
+              onChangeText={setPrinterPort}
+              placeholder="9100"
+              placeholderTextColor={AppPalette.mutedText}
+              keyboardType="number-pad"
+            />
+          </View>
+        </View>
+      )}
+
       <View style={styles.buttonContainer}>
         <TouchableOpacity
           style={[styles.button, (isScanning || isConnecting || isLoading) && styles.disabledButton]}
@@ -103,7 +176,11 @@ export default function PrinterSettingsScreen() {
             </View>
           ) : (
             <Text style={styles.buttonText}>
-              {connectedDevice ? 'Disconnect Printer' : 'Scan & Connect Printer'}
+              {connectedDevice
+                ? 'Disconnect Printer'
+                : mode === 'net'
+                  ? 'Connect Printer'
+                  : 'Scan & Connect Printer'}
             </Text>
           )}
         </TouchableOpacity>
@@ -119,16 +196,27 @@ export default function PrinterSettingsScreen() {
         )}
       </View>
 
-      {!connectedDevice && <PrinterDeviceList devices={devices} connecting={isConnecting} onConnect={connectToDevice} />}
+      {!connectedDevice && mode === 'ble' && (
+        <PrinterDeviceList devices={devices} connecting={isConnecting} onConnect={connectToDevice} />
+      )}
 
       <View style={styles.infoContainer}>
         <Text style={styles.infoTitle}>Instructions:</Text>
         <Text style={styles.infoText}>
-          1. Make sure your thermal printer is turned on and in pairing mode{'\n'}
-          2. Tap Scan & Connect Printer to find available devices{'\n'}
-          3. Select your printer from the list{'\n'}
-          4. Use Test Print to verify the connection{'\n'}
-          5. The printer will be used for ticket printing in the main app
+          {mode === 'net'
+            ? (
+              '1. Connect the printer and this device to the same local Wi-Fi/LAN\n' +
+              '2. Enter the printer local IP address and port (usually 9100)\n' +
+              '3. Tap Connect Printer\n' +
+              '4. Use Test Print to verify the connection'
+            )
+            : (
+              '1. Make sure your thermal printer is turned on and in pairing mode\n' +
+              '2. Tap Scan & Connect Printer to find available devices\n' +
+              '3. Select your printer from the list\n' +
+              '4. Use Test Print to verify the connection\n' +
+              '5. The printer will be used for ticket printing in the main app'
+            )}
         </Text>
       </View>
     </ScrollView>
@@ -161,6 +249,58 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     color: AppPalette.primary,
     textAlign: 'center',
+  },
+  modeSelector: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 16,
+  },
+  modeOption: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 8,
+    backgroundColor: AppPalette.borderLight,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+  },
+  modeOptionActive: {
+    backgroundColor: AppPalette.primary,
+    borderColor: AppPalette.primary,
+  },
+  modeOptionText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: AppPalette.mutedText,
+  },
+  modeOptionTextActive: {
+    color: AppPalette.surface,
+  },
+  netConfigContainer: {
+    backgroundColor: AppPalette.surface,
+    padding: 16,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: AppPalette.borderLight,
+    marginBottom: 16,
+    gap: 12,
+  },
+  fieldGroup: {
+    gap: 4,
+  },
+  fieldLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: AppPalette.text,
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: AppPalette.border,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    backgroundColor: AppPalette.surface,
+    color: AppPalette.text,
   },
   buttonContainer: {
     gap: 12,

@@ -4,7 +4,6 @@ import type { Ticket } from '../models/Ticket';
 
 // Divisible by 1, 2, 3, and 4 columns so grid rows stay balanced.
 const PAGE_SIZE = 24;
-const SEARCH_LIMIT = 120;
 
 function compareHistoryOrder(a: Ticket, b: Ticket): number {
   const timeDiff = (b.timestamp ?? 0) - (a.timestamp ?? 0);
@@ -24,18 +23,12 @@ export function useTicketHistory() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(true);
-  const [searchQuery, setSearchQuery] = useState('');
 
   const busy = useRef(false);
   const loadedCount = useRef(0);
   const lastCursor = useRef<TicketHistoryCursor | undefined>(undefined);
   const generation = useRef(0);
   const mounted = useRef(false);
-  const searchQueryRef = useRef('');
-
-  useEffect(() => {
-    searchQueryRef.current = searchQuery;
-  }, [searchQuery]);
 
   const reload = useCallback(async (manual = false, preserveWindow = false) => {
     const request = ++generation.current;
@@ -43,18 +36,15 @@ export function useTicketHistory() {
     setLoadingMore(false);
     if (manual) setRefreshing(true);
 
-    const activeQuery = searchQueryRef.current.trim();
     const limit = preserveWindow ? Math.max(PAGE_SIZE, loadedCount.current) : PAGE_SIZE;
 
     try {
-      const page = activeQuery
-        ? await ticketRepository.searchTickets(activeQuery, SEARCH_LIMIT)
-        : await ticketRepository.getTicketsPage(limit, 0);
+      const page = await ticketRepository.getTicketsPage(limit, 0);
       if (!mounted.current || request !== generation.current) return;
       setTickets(page);
       loadedCount.current = page.length;
-      lastCursor.current = activeQuery ? undefined : cursorFromTicket(page[page.length - 1]);
-      setHasMore(!activeQuery && page.length === limit);
+      lastCursor.current = cursorFromTicket(page[page.length - 1]);
+      setHasMore(page.length === limit);
       setError(null);
     } catch (cause) {
       if (mounted.current && request === generation.current) {
@@ -70,7 +60,7 @@ export function useTicketHistory() {
   }, []);
 
   const loadMore = useCallback(async () => {
-    if (busy.current || !hasMore || searchQueryRef.current.trim()) return;
+    if (busy.current || !hasMore) return;
     busy.current = true;
     setLoadingMore(true);
     const request = generation.current;
@@ -109,9 +99,8 @@ export function useTicketHistory() {
     mounted.current = true;
     const unsubscribe = ticketRepository.subscribe((type, ticket) => {
       if (!mounted.current) return;
-      const isSearching = searchQueryRef.current.trim().length > 0;
 
-      if (type === 'load' || isSearching) {
+      if (type === 'load') {
         // Keep the user's loaded window intact instead of snapping back to page 1.
         void reload(false, true);
         return;
@@ -183,18 +172,6 @@ export function useTicketHistory() {
     };
   }, [reload]);
 
-  const initialSearchEffect = useRef(true);
-  useEffect(() => {
-    if (initialSearchEffect.current) {
-      initialSearchEffect.current = false;
-      return;
-    }
-    const timer = setTimeout(() => {
-      void reload(false, false);
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [searchQuery, reload]);
-
   const refresh = useCallback(() => { void reload(true, false); }, [reload]);
-  return { tickets, initialLoading, refreshing, loadingMore, error, refresh, loadMore, searchQuery, setSearchQuery };
+  return { tickets, initialLoading, refreshing, loadingMore, error, refresh, loadMore };
 }

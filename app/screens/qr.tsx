@@ -1,7 +1,6 @@
 import { ticketRepository } from '@/data/ticketRepository';
 import type { Ticket, TicketItem } from '@/models/Ticket';
 import { ra9mRabee7Service } from '@/services/ra9mRabee7Service';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { MaterialIcons } from '@expo/vector-icons';
 import { Camera, CameraView } from 'expo-camera';
 import { useRouter } from 'expo-router';
@@ -104,7 +103,7 @@ export default function QrScreen() {
   const recentScanCacheRef = useRef<Map<string, number>>(new Map());
 
   // Basic guards to reduce abuse surface
-  const isLikelyUrl = (s: string) => /^(https?:\/\/|mailto:|ftp:\/\/|tel:|javascript:|data:|file:)/i.test(s.trim());
+  const isLikelyUrl = (s: string) => /^(https?:\/\/|wss?:\/\/|mailto:|ftp:\/\/|tel:|javascript:|data:|file:)/i.test(s.trim()) || /:\/\//i.test(s);
   const MAX_QR_LENGTH = 2048; // hard cap to avoid huge inputs
   const normalizeTicketDate = (date: string): string | null => {
     if (/^\d{4}-\d{2}-\d{2}$/.test(date)) return date;
@@ -121,7 +120,7 @@ export default function QrScreen() {
     }
     return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
   };
-  const sanitizeText = (t: string) => (isLikelyUrl(t) || /:\/\//i.test(t)) ? 'Ticket Machi Diali' : t;
+  const sanitizeText = (t: string) => isLikelyUrl(t) ? 'Ticket Machi Diali' : t;
   const publishScanResult = async (
     message: string,
     details: Omit<ScanResultPayload, 'type' | 'message' | 'at'> = {},
@@ -193,34 +192,6 @@ export default function QrScreen() {
         setPayoutAmount(null);
         return;
       }
-
-      // 2b) Auto-pairing QR support: accept versatile schemas
-      // Accepted examples:
-      // { "type": "pair", "url": "ws://ip:8080", "channel": "pos-123", "deviceId": "companion-1" }
-      // { "pairing": true, "relayUrl": "ws://ip:8080", "channel": "..." }
-      try {
-        const candidateUrl: string | undefined =
-          typeof payload.url === 'string' ? payload.url :
-          (typeof payload.relayUrl === 'string' ? payload.relayUrl : undefined);
-        const isPairing = payload.type === 'pair' || payload.pairing === true || !!candidateUrl;
-        if (isPairing && candidateUrl && /^wss?:\/\//i.test(candidateUrl)) {
-          const nextChannel: string = typeof payload.channel === 'string' && payload.channel.trim() ? payload.channel.trim() : 'default';
-          const nextDeviceId: string = typeof payload.deviceId === 'string' && payload.deviceId.trim() ? payload.deviceId.trim() : `device-${Date.now()}`;
-          await Promise.all([
-            AsyncStorage.setItem('pairing:url', candidateUrl),
-            AsyncStorage.setItem('pairing:channel', nextChannel),
-            AsyncStorage.setItem('pairing:deviceId', nextDeviceId),
-          ]);
-          await showScanMessage('Paired successfully');
-          setResultTimestamp(new Date().toLocaleString());
-          setLastTicket(null);
-          setIsWin(null);
-          setPayoutAmount(null);
-          // Navigate to WebSocket screen for immediate connection
-          try { router.push('/screens/websoket'); } catch {}
-          return;
-        }
-      } catch {}
 
       // 3) Strictly whitelist accepted fields
       const payloadTicketIdRaw: string | undefined = typeof payload.ticketId === 'string' ? payload.ticketId : undefined;
@@ -297,8 +268,8 @@ export default function QrScreen() {
       }
 
       if (!ticket) {
-        // Unknown or fake ticket id
-        await showScanMessage('Ticket Machi Diali');
+        // Ticket not found in local repository
+        await showScanMessage('Ticket not found');
         setResultTimestamp(new Date().toLocaleString());
         setLastTicket(null);
         setIsWin(null);
