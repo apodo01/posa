@@ -33,6 +33,51 @@ jest.mock('expo-sqlite', () => ({
       if (sql.includes('FROM ticket_deletions')) {
         return sql.includes('WHERE synced = 0') ? mockDeletions.filter(r => r.synced === 0) : [...mockDeletions];
       }
+      if (sql.includes('SELECT ticket_id FROM tickets')) {
+        return mockDbRows.map(row => ({ ticket_id: row.ticket_id }));
+      }
+      if (sql.includes('NOT GLOB')) {
+        const code = params[0] as string;
+        const iso = params[1] as string;
+        const dmyPadded = params[2] as string;
+        const dmyUnpadded = params[3] as string;
+        const isIso = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v);
+        const isDmy = (v: string) => /^\d{2}\/\d{2}\/\d{4}$/.test(v);
+        return mockDbRows
+          .filter(row => row.code === code && (
+            row.date === iso ||
+            row.date === dmyPadded ||
+            row.date === dmyUnpadded ||
+            (row.date_to != null && row.date_to !== '') ||
+            (!isIso(row.date) && !isDmy(row.date))
+          ))
+          .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0) || b.ticket_id.localeCompare(a.ticket_id));
+      }
+      if (sql.includes('timestamp < ?')) {
+        const scoped = sql.includes('WHERE code = ?');
+        const ts = Number(params[scoped ? 1 : 0]);
+        const id = String(params[scoped ? 3 : 2]);
+        const limit = Number(params[scoped ? 4 : 3]);
+        return mockDbRows
+          .filter(row => (!scoped || row.code === params[0]) && (
+            (row.timestamp ?? 0) < ts || ((row.timestamp ?? 0) === ts && row.ticket_id < id)
+          ))
+          .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0) || b.ticket_id.localeCompare(a.ticket_id))
+          .slice(0, limit);
+      }
+      if (sql.includes('LIKE ?')) {
+        const scoped = sql.includes('WHERE code = ?');
+        const pattern = String(params[scoped ? 1 : 0]).replace(/%/g, '');
+        const limit = Number(params[scoped ? 3 : 3]);
+        return mockDbRows
+          .filter(row => (!scoped || row.code === params[0]) && (
+            row.ticket_id.includes(pattern) ||
+            (row.code ?? '').includes(pattern) ||
+            row.date.includes(pattern)
+          ))
+          .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0) || b.ticket_id.localeCompare(a.ticket_id))
+          .slice(0, limit);
+      }
       if (sql.includes('LIMIT ? OFFSET ?')) {
         const scoped = sql.includes('WHERE code = ?');
         const rows = mockDbRows.filter(row => !scoped || row.code === params[0])
@@ -342,6 +387,71 @@ describe('ticketRepository sync & event semantics', () => {
     const second = await ticketRepository.getTicketsPage(2, 2);
     expect(first.map(ticket => ticket.ticketId)).toEqual(['page-c', 'page-b']);
     expect(second.map(ticket => ticket.ticketId)).toEqual(['page-a']);
+  });
+
+  it('paginates with a cursor without skipping rows after concurrent inserts', async () => {
+    await ticketRepository.upsertTicketsFromCloud([
+      makeTicket('c-1', { timestamp: 100 }),
+      makeTicket('c-2', { timestamp: 200 }),
+      makeTicket('c-3', { timestamp: 300 }),
+    ]);
+    const first = await ticketRepository.getTicketsPage(2, 0);
+    expect(first.map(t => t.ticketId)).toEqual(['c-3', 'c-2']);
+
+    // Simulate a new ticket arriving before the user scrolls to page 2.
+    await ticketRepository.upsertTicketsFromCloud([makeTicket('c-4', { timestamp: 400 })]);
+
+    const last = first[first.length - 1];
+    const second = await ticketRepository.getTicketsPage(2, first.length, {
+      timestamp: last.timestamp!,
+      ticketId: last.ticketId,
+    });
+    expect(second.map(t => t.ticketId)).toEqual(['c-1']);
+  });
+
+  it('queries all ticket date formats and tirage ranges for a date without missing edits', async () => {
+    const iso = makeTicket('d-iso', { date: '2026-12-23' });
+    const dmy = makeTicket('d-dmy', { date: '23/12/2026' });
+    const tirage = makeTicket('d-tirage', { date: '22/12/2026', dateTo: '24/12/2026' });
+    const otherDay = makeTicket('d-other', { date: '22/12/2026' });
+    const otherUser = makeTicket('d-user2', { date: '23/12/2026', code: '002' });
+    await ticketRepository.upsertTicketsFromCloud([iso, dmy, tirage, otherDay, otherUser]);
+
+    const initial = await ticketRepository.getTicketsForDate('2026-12-23', '001');
+    expect(initial.map(t => t.ticketId).sort()).toEqual(['d-dmy', 'd-iso', 'd-tirage']);
+
+    // Edit a ticket to move it off 2026-12-23 and verify it disappears from 23 and appears on 24.
+    mockCloud.isOnline.mockResolvedValue(false);
+    await ticketRepository.updateTicket({ ...dmy, date: '24/12/2026' });
+    const after23 = await ticketRepository.getTicketsForDate('2026-12-23', '001');
+    const after24 = await ticketRepository.getTicketsForDate('2026-12-24', '001');
+    expect(after23.map(t => t.ticketId).sort()).toEqual(['d-iso', 'd-tirage']);
+    expect(after24.map(t => t.ticketId).sort()).toEqual(['d-dmy', 'd-tirage']);
+  });
+
+  it('adds missing cloud tickets in one batch marked synced with a single load event', async () => {
+    await ticketRepository.upsertTicketsFromCloud([makeTicket('bulk-existing')]);
+    mockCloud.isOnline.mockResolvedValue(true);
+    await ticketRepository.createTicket(makeTicket('bulk-deleted'));
+    await flush(10);
+    await ticketRepository.deleteTicket('bulk-deleted');
+    await flush(10);
+
+    const events: string[] = [];
+    const unsubscribe = ticketRepository.subscribe(type => events.push(type));
+    const added = await ticketRepository.addTicketsIfNotExist([
+      makeTicket('bulk-existing'),
+      makeTicket('bulk-deleted'),
+      makeTicket('bulk-new-1'),
+      makeTicket('bulk-new-2'),
+    ]);
+    unsubscribe();
+
+    expect(added).toBe(2);
+    expect(events).toEqual(['load']);
+    mockCloud.createTicketInCloud.mockClear();
+    await ticketRepository.syncWithCloud();
+    expect(mockCloud.createTicketInCloud).not.toHaveBeenCalled();
   });
 
 });

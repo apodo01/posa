@@ -158,21 +158,24 @@ export function TicketDisplay({
 
 const styles = StyleSheet.create({
   container: {
-    width: 220,
+    width: 240,
     alignSelf: 'center',
   },
   captureCanvas: {
-    width: 220,
-    backgroundColor: '#000000',
+    width: 240,
+    paddingHorizontal: 10,
+    paddingTop: 8,
+    paddingBottom: 12,
+    backgroundColor: AppPalette.background,
   },
   ticketImage: {
     width: '100%',
-    backgroundColor: '#ffffff',
-    padding: 6,
-    borderRadius: 9,
-    overflow: 'hidden',
+    backgroundColor: AppPalette.surface,
+    padding: 8,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: AppPalette.borderLight,
+    boxShadow: '0px 3px 8px 0px rgba(15, 23, 42, 0.16)',
   },
   dateTime: {
     fontSize: 12,
@@ -189,7 +192,7 @@ const styles = StyleSheet.create({
   itemSeparator: { height: 1, backgroundColor: AppPalette.borderLight, marginVertical: 4 },
   totalRow: { alignItems: 'flex-end', marginBottom: 6 },
   totalText: { fontSize: 14, fontWeight: 'bold' },
-  actionRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 },
+  actionRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 4, paddingHorizontal: 10 },
   qrContainer: { alignItems: 'flex-start', justifyContent: 'flex-end' },
   footerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: 6 },
   contactContainer: { alignItems: 'flex-end', justifyContent: 'flex-end' },

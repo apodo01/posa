@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SQLite from 'expo-sqlite';
-import { Ticket, isValidTicket } from '../models/Ticket';
+import { Ticket, isValidTicket, ticketCoversDate } from '../models/Ticket';
 import { authStore } from '../services/auth/store';
 import { CloudSync } from '../services/cloudSync';
 import { SyncQueue } from './syncQueue';
@@ -14,7 +14,13 @@ export type TicketEventType = 'create' | 'update' | 'delete' | 'load';
 // date/code distributions were affected — see docs/TICKET_DATA_FLOW.md §2.5.2)
 export interface TicketPreviousLocation {
   date?: string;
+  dateTo?: string;
   code?: string | null;
+}
+
+export interface TicketHistoryCursor {
+  timestamp: number;
+  ticketId: string;
 }
 
 // Event listener type
@@ -42,6 +48,7 @@ class TicketRepository {
   private localWork: Promise<void> = Promise.resolve();
   private syncRun: Promise<void> | null = null;
   private queueRecovered = false;
+  private syncInterval: ReturnType<typeof setInterval> | null = null;
 
   // Serialize local mutations, merges and acknowledgments.
   private withLocalWork<T>(work: () => Promise<T>): Promise<T> {
@@ -108,6 +115,8 @@ class TicketRepository {
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_date ON tickets (date);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_history ON tickets (timestamp DESC, ticket_id DESC);`);
       await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_code_history ON tickets (code, timestamp DESC, ticket_id DESC);`);
+      await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_code_date ON tickets (code, date);`);
+      await db.execAsync(`CREATE INDEX IF NOT EXISTS idx_tickets_date_to ON tickets (date_to);`);
       this.isInitialized = true;
       void this.initializeSync();
     } catch (error) {
@@ -119,9 +128,11 @@ class TicketRepository {
     try {
       await this.migrateTickets();
       await this.syncWithCloud();
-      setInterval(() => {
-        this.syncWithCloud();
-      }, 5 * 60 * 1000);
+      if (!this.syncInterval) {
+        this.syncInterval = setInterval(() => {
+          void this.syncWithCloud();
+        }, 5 * 60 * 1000);
+      }
     } catch (error) {
       console.error('Failed to initialize ticket sync:', error);
     }
@@ -162,6 +173,7 @@ class TicketRepository {
    * Get all tickets from SQLite
    */
   async getAllTickets(): Promise<Ticket[]> {
+    await this.databaseReady;
     if (!this.isInitialized) return [];
 
     try {
@@ -169,9 +181,9 @@ class TicketRepository {
       if (!session.code) return [];
 
       const result = session.role === 'admin'
-        ? await db.getAllAsync('SELECT * FROM tickets ORDER BY timestamp DESC')
+        ? await db.getAllAsync('SELECT * FROM tickets ORDER BY timestamp DESC, ticket_id DESC')
         : await db.getAllAsync(
-          'SELECT * FROM tickets WHERE code = ? ORDER BY timestamp DESC',
+          'SELECT * FROM tickets WHERE code = ? ORDER BY timestamp DESC, ticket_id DESC',
           [session.code],
         );
       return result.map(row => this.rowToTicket(row));
@@ -181,13 +193,29 @@ class TicketRepository {
     }
   }
 
-  /** Read a bounded page for history, ordered consistently across pages. */
-  async getTicketsPage(limit: number, offset: number): Promise<Ticket[]> {
+  /**
+   * Read a bounded page for history, ordered consistently across pages.
+   * Supports optional keyset cursor pagination to prevent skipped rows when
+   * tickets are inserted concurrently.
+   */
+  async getTicketsPage(limit: number, offset: number, cursor?: TicketHistoryCursor): Promise<Ticket[]> {
     await this.databaseReady;
     if (!this.isInitialized) return [];
     const session = authStore.getSession();
     if (!session.code) return [];
     const count = Math.max(1, Math.floor(limit));
+    if (cursor) {
+      const rows = session.role === 'admin'
+        ? await db.getAllAsync(
+          'SELECT * FROM tickets WHERE (timestamp < ? OR (timestamp = ? AND ticket_id < ?)) ORDER BY timestamp DESC, ticket_id DESC LIMIT ?',
+          [cursor.timestamp, cursor.timestamp, cursor.ticketId, count],
+        )
+        : await db.getAllAsync(
+          'SELECT * FROM tickets WHERE code = ? AND (timestamp < ? OR (timestamp = ? AND ticket_id < ?)) ORDER BY timestamp DESC, ticket_id DESC LIMIT ?',
+          [session.code, cursor.timestamp, cursor.timestamp, cursor.ticketId, count],
+        );
+      return rows.map(row => this.rowToTicket(row));
+    }
     const start = Math.max(0, Math.floor(offset));
     const rows = session.role === 'admin'
       ? await db.getAllAsync('SELECT * FROM tickets ORDER BY timestamp DESC, ticket_id DESC LIMIT ? OFFSET ?', [count, start])
@@ -196,9 +224,74 @@ class TicketRepository {
   }
 
   /**
+   * Query tickets covering a specific local date (YYYY-MM-DD) for the active code.
+   * Handles both YYYY-MM-DD and DD/MM/YYYY formats, multi-day tirage ranges
+   * (date_to), and any non-standard legacy date strings so no ticket is dropped.
+   */
+  async getTicketsForDate(targetDateYMD: string, code?: string): Promise<Ticket[]> {
+    await this.databaseReady;
+    if (!this.isInitialized) return [];
+    const session = authStore.getSession();
+    const targetCode = code ?? session.code;
+    if (!session.code || !targetCode) return [];
+    if (session.role !== 'admin' && targetCode !== session.code) return [];
+
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(targetDateYMD);
+    if (!match) return [];
+    const [, year, month, day] = match;
+    const dmyPadded = `${day}/${month}/${year}`;
+    const dmyUnpadded = `${Number(day)}/${Number(month)}/${year}`;
+
+    const rows = await db.getAllAsync(
+      `SELECT * FROM tickets
+       WHERE code = ?
+         AND (
+           date = ?
+           OR date = ?
+           OR date = ?
+           OR (date_to IS NOT NULL AND date_to != '')
+           OR (
+             date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+             AND date NOT GLOB '[0-9][0-9]/[0-9][0-9]/[0-9][0-9][0-9][0-9]'
+           )
+         )
+       ORDER BY timestamp DESC, ticket_id DESC`,
+      [targetCode, targetDateYMD, dmyPadded, dmyUnpadded],
+    );
+    return rows
+      .map(row => this.rowToTicket(row))
+      .filter(ticket => ticketCoversDate(ticket, targetDateYMD));
+  }
+
+  /**
+   * Search tickets by ID or user code directly in SQLite.
+   */
+  async searchTickets(query: string, limit = 100): Promise<Ticket[]> {
+    await this.databaseReady;
+    if (!this.isInitialized) return [];
+    const session = authStore.getSession();
+    if (!session.code) return [];
+    const trimmed = query.trim();
+    if (!trimmed) return this.getTicketsPage(limit, 0);
+    const pattern = `%${trimmed}%`;
+    const count = Math.max(1, Math.floor(limit));
+    const rows = session.role === 'admin'
+      ? await db.getAllAsync(
+        'SELECT * FROM tickets WHERE (ticket_id LIKE ? OR code LIKE ? OR date LIKE ?) ORDER BY timestamp DESC, ticket_id DESC LIMIT ?',
+        [pattern, pattern, pattern, count],
+      )
+      : await db.getAllAsync(
+        'SELECT * FROM tickets WHERE code = ? AND (ticket_id LIKE ? OR date LIKE ?) ORDER BY timestamp DESC, ticket_id DESC LIMIT ?',
+        [session.code, pattern, pattern, count],
+      );
+    return rows.map(row => this.rowToTicket(row));
+  }
+
+  /**
    * Get a ticket by ID
    */
   async getTicketById(ticketId: string): Promise<Ticket | null> {
+    await this.databaseReady;
     if (!this.isInitialized) return null;
 
     try {
@@ -346,6 +439,7 @@ class TicketRepository {
       // know which date/code distributions were affected (spec §2.5.2)
       this.emitEvent('update', ticketWithUserCode, {
         date: existingTicket.date,
+        ...(existingTicket.dateTo ? { dateTo: existingTicket.dateTo } : {}),
         code: existingTicket.code ?? null,
       });
 
@@ -438,19 +532,33 @@ class TicketRepository {
         }
         const dirtyRows = await db.getAllAsync<any>('SELECT * FROM tickets WHERE synced = 0');
         const deletions = await db.getAllAsync<any>('SELECT * FROM ticket_deletions WHERE synced = 0');
+        const queueByTicketId = new Map<string, { id: string; type: string; data?: Ticket }[]>();
+        for (const op of this.syncQueue.getQueueSnapshot()) {
+          let list = queueByTicketId.get(op.id);
+          if (!list) {
+            list = [];
+            queueByTicketId.set(op.id, list);
+          }
+          list.push(op);
+        }
         for (const row of deletions) {
-          if (!this.syncQueue.getQueue().some(op => op.id === row.ticket_id && op.type === 'delete')) {
-            await this.syncQueue.addToQueue('delete', row.ticket_id, JSON.parse(row.data));
+          const existingOps = queueByTicketId.get(row.ticket_id);
+          if (!existingOps?.some(op => op.type === 'delete')) {
+            const parsed = JSON.parse(row.data) as Ticket;
+            await this.syncQueue.addToQueue('delete', row.ticket_id, parsed);
+            const list = existingOps ?? [];
+            list.push({ id: row.ticket_id, type: 'delete', data: parsed });
+            queueByTicketId.set(row.ticket_id, list);
           }
         }
+        const fingerprint = (t: Ticket) => JSON.stringify([
+          t.date, t.dateTo || null, t.time, t.userName, t.code || null, t.phone || null,
+          t.numbers, t.prices, t.items || null, t.total, t.qrData || null,
+        ]);
         for (const row of dirtyRows) {
           const ticket = this.rowToTicket(row);
-          const pending = this.syncQueue.getQueue().filter(op => op.id === row.ticket_id);
+          const pending = queueByTicketId.get(row.ticket_id) ?? [];
           const last = pending[pending.length - 1];
-          const fingerprint = (t: Ticket) => JSON.stringify([
-            t.date, t.dateTo || null, t.time, t.userName, t.code || null, t.phone || null,
-            t.numbers, t.prices, t.items || null, t.total, t.qrData || null,
-          ]);
           if (!last || (last.type !== 'delete' && last.data && fingerprint(last.data) !== fingerprint(ticket))) {
             const type = pending.some(op => op.type === 'create') ? 'update'
               : row.dirty_type === 'update' ? 'update' : 'create';
@@ -460,13 +568,21 @@ class TicketRepository {
       });
       if (!(await CloudSync.isOnline())) return;
 
-      const queue = this.syncQueue.getQueue();
-      const ids = [...new Set(queue.map(op => op.id))];
+      const opsById = new Map<string, ReturnType<typeof this.syncQueue.getQueue>>();
+      for (const op of this.syncQueue.getQueueSnapshot()) {
+        let list = opsById.get(op.id);
+        if (!list) {
+          list = [];
+          opsById.set(op.id, list);
+        }
+        list.push(op);
+      }
+      const ids = Array.from(opsById.keys());
       let nextIndex = 0;
       const worker = async () => {
         while (nextIndex < ids.length) {
           const id = ids[nextIndex++];
-          for (const op of queue.filter(item => item.id === id)) {
+          for (const op of opsById.get(id) ?? []) {
             if (!this.syncQueue.isCurrent(op)) continue;
             if (session.role !== 'admin' && op.data?.code !== session.code) continue;
             try {
@@ -476,7 +592,7 @@ class TicketRepository {
 
               await this.withLocalWork(async () => {
                 if (!(await this.syncQueue.removeIfCurrent(op))) return;
-                          const hasPending = this.syncQueue.getQueue().some(item => item.id === id);
+                const hasPending = this.syncQueue.getQueueSnapshot().some(item => item.id === id);
                 if (op.type === 'create' && hasPending) {
                   await db.runAsync("UPDATE tickets SET dirty_type = 'update' WHERE ticket_id = ?", [id]);
                 }
@@ -618,22 +734,55 @@ class TicketRepository {
   }
 
   /**
-   * Add tickets to local storage only if they don't already exist
+   * Add cloud tickets to local storage only if they don't already exist
+   * (single SQLite transaction, marked synced = 1, single 'load' event).
    */
   async addTicketsIfNotExist(tickets: Ticket[]): Promise<number> {
-    if (!this.isInitialized) {
-      throw new Error('TicketRepository not initialized');
-    }
-
-    let added = 0;
-    for (const ticket of tickets) {
-      const existing = await this.getTicketById(ticket.ticketId);
-      if (!existing) {
-        await this.createTicket(ticket);
-        added++;
+    return this.withLocalWork(async () => {
+      await this.databaseReady;
+      if (!this.isInitialized) {
+        throw new Error('TicketRepository not initialized');
       }
-    }
-    return added;
+      if (tickets.length === 0) return 0;
+
+      const existingRows = await db.getAllAsync<{ ticket_id: string }>('SELECT ticket_id FROM tickets');
+      const existingIds = new Set(existingRows.map(row => row.ticket_id));
+      const deletedRows = await db.getAllAsync<{ ticket_id: string }>('SELECT ticket_id FROM ticket_deletions');
+      for (const row of deletedRows) existingIds.add(row.ticket_id);
+
+      let added = 0;
+      await db.withTransactionAsync(async () => {
+        for (const source of tickets) {
+          if (!source?.ticketId || existingIds.has(source.ticketId)) continue;
+          const ticket = normalizeTicketItems(source);
+          await db.runAsync(
+            `INSERT INTO tickets
+             (ticket_id, date, date_to, time, user_name, code, phone, numbers, prices, total, timestamp, qr_data, items, synced)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+            [
+              ticket.ticketId,
+              ticket.date || '',
+              ticket.dateTo || null,
+              ticket.time || '',
+              ticket.userName || '',
+              ticket.code || null,
+              ticket.phone || null,
+              JSON.stringify(ticket.numbers || []),
+              JSON.stringify(ticket.prices || []),
+              ticket.total || '0.00',
+              ticket.timestamp || Date.now(),
+              ticket.qrData || null,
+              ticket.items ? JSON.stringify(ticket.items) : null,
+            ],
+          );
+          existingIds.add(ticket.ticketId);
+          added++;
+        }
+      });
+
+      if (added > 0) this.emitEvent('load');
+      return added;
+    });
   }
 
   /**

@@ -72,7 +72,7 @@ export default function RootLayout() {
   }, []);
 
   useEffect(() => {
-    const id = setInterval(() => {
+    const syncLockRoute = () => {
       const s = authStore.getSession();
       const onLock = !s.role || s.locked;
       if (onLock && pathname !== '/auth/lock') {
@@ -81,8 +81,9 @@ export default function RootLayout() {
       if (!onLock && pathname === '/auth/lock') {
         router.replace('/(tabs)');
       }
-    }, 500);
-    return () => clearInterval(id);
+    };
+    syncLockRoute();
+    return authStore.subscribe(syncLockRoute);
   }, [router, pathname]);
 
   return (

@@ -3,10 +3,10 @@ import { File, Paths } from 'expo-file-system';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import { useFocusEffect } from 'expo-router';
-import React, { Fragment, useCallback, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Platform, ScrollView, StyleSheet, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import React, { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, FlatList, Modal, Platform, ScrollView, StyleSheet, TouchableOpacity, useWindowDimensions, View } from 'react-native';
 import { useOrientation } from '../../hooks/useOrientation';
-import { useTickets } from '../../hooks/useTickets';
+import { ticketRepository } from '../../data/ticketRepository';
 import { formatTicketDate, ticketCoversDate, Ticket } from '../../models/Ticket';
 import { authStore } from '../../services/auth/store';
 import { ra9mRabee7Service } from '../../services/ra9mRabee7Service';
@@ -85,7 +85,7 @@ const TicketDetail: React.FC<TicketDetailProps> = ({ ticket, visible, onClose })
       animationType="slide"
       transparent={true}
       visible={visible}
-      onRequestClose={() => {}}
+      onRequestClose={onClose}
     >
       <View style={styles.modalOverlay}>
         <View style={styles.modalContent}>
@@ -186,16 +186,6 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
   const isLandscape = orientation === 'landscape';
   const isWideLandscape = orientation === 'landscape' && width > 800;
 
-  const { tickets, loading } = useTickets();
-  const sessionCode = authStore.getSession().code;
-  const userTickets = useMemo(
-    () => sessionCode ? tickets.filter(ticket => ticket.code === sessionCode) : [],
-    [tickets, sessionCode]
-  );
-  const ticketsById = useMemo(
-    () => new Map(userTickets.map(ticket => [ticket.ticketId, ticket])),
-    [userTickets]
-  );
   const [selectedTicket, setSelectedTicket] = useState<Ticket | null>(null);
   const [modalVisible, setModalVisible] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -204,6 +194,86 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
   const [winningNumberLoading, setWinningNumberLoading] = useState(true);
   const winningNumberRequest = useRef(0);
   const [winningNumber, setWinningNumber] = useState<string | null>(null);
+  const sessionCode = authStore.getSession().code;
+  const selectedDateString = useMemo(() => [
+    selectedDate.getFullYear(),
+    String(selectedDate.getMonth() + 1).padStart(2, '0'),
+    String(selectedDate.getDate()).padStart(2, '0'),
+  ].join('-'), [selectedDate]);
+
+  // Single source of truth: query only tickets covering selectedDate + sessionCode
+  // directly from SQLite and always recompute from post-write SQLite state on changes.
+  const activeTicketsKey = `${sessionCode ?? ''}:${selectedDateString}`;
+  const [ticketState, setTicketState] = useState<{ key: string | null; tickets: Ticket[] }>({
+    key: null,
+    tickets: [],
+  });
+  const userTickets = useMemo(
+    () => (ticketState.key === activeTicketsKey ? ticketState.tickets : []),
+    [ticketState, activeTicketsKey],
+  );
+  const loading = Boolean(sessionCode) && ticketState.key !== activeTicketsKey;
+  const ticketsRequestRef = useRef(0);
+
+  const loadTicketsForDate = useCallback(async () => {
+    const requestId = ++ticketsRequestRef.current;
+    if (!sessionCode) {
+      setTicketState({ key: activeTicketsKey, tickets: [] });
+      return;
+    }
+    try {
+      const rows = await ticketRepository.getTicketsForDate(selectedDateString, sessionCode);
+      if (ticketsRequestRef.current === requestId) {
+        setTicketState({ key: activeTicketsKey, tickets: rows });
+      }
+    } catch (error) {
+      console.error('[DailyList] Failed to load tickets for date:', error);
+      if (ticketsRequestRef.current === requestId) {
+        setTicketState(prev => (prev.key === activeTicketsKey ? prev : { key: activeTicketsKey, tickets: [] }));
+      }
+    }
+  }, [activeTicketsKey, selectedDateString, sessionCode]);
+
+  useEffect(() => {
+    const requestRef = ticketsRequestRef;
+    let active = true;
+    const requestId = ++requestRef.current;
+    if (!sessionCode) {
+      return;
+    }
+    void ticketRepository.getTicketsForDate(selectedDateString, sessionCode).then(rows => {
+      if (active && requestRef.current === requestId) {
+        setTicketState({ key: activeTicketsKey, tickets: rows });
+      }
+    }).catch(error => {
+      console.error('[DailyList] Failed to load tickets for date:', error);
+      if (active && requestRef.current === requestId) {
+        setTicketState(prev => (prev.key === activeTicketsKey ? prev : { key: activeTicketsKey, tickets: [] }));
+      }
+    });
+    const unsubscribe = ticketRepository.subscribe((eventType, ticket, previous) => {
+      if (
+        eventType !== 'load' &&
+        ticket?.code !== sessionCode &&
+        previous?.code !== sessionCode
+      ) {
+        return;
+      }
+      // Always re-query SQLite post-write so add/edit/delete (including date/dateTo/code edits)
+      // can never leave stale or missing tickets in the active date's distribution.
+      void loadTicketsForDate();
+    });
+    return () => {
+      active = false;
+      requestRef.current++;
+      unsubscribe();
+    };
+  }, [activeTicketsKey, loadTicketsForDate, selectedDateString, sessionCode]);
+
+  const ticketsById = useMemo(
+    () => new Map(userTickets.map(ticket => [ticket.ticketId, ticket])),
+    [userTickets]
+  );
   
 
 
@@ -393,14 +463,16 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     ].join('-');
 
     // Create a new distribution for the current date
+    const sheets = PRICE_DENOMINATIONS.map(denomination => ({
+      denomination,
+      numbers: [] as TicketNumber[],
+      total: 0,
+      count: 0,
+    }));
+    const sheetsByDenom = new Map<number, PriceSheet>(sheets.map(sheet => [sheet.denomination, sheet]));
     const newDistribution: DailyPriceDistribution = {
       date: targetDate,
-      sheets: PRICE_DENOMINATIONS.map(denomination => ({
-        denomination,
-        numbers: [],
-        total: 0,
-        count: 0
-      })),
+      sheets,
       globalTotal: 0,
       totalCount: 0
     };
@@ -408,6 +480,8 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     let globalTotal = 0;
     let totalOriginalItems = 0;
     let payoutTotal = 0;
+    const names = new Set<string>();
+    const codes = new Set<string>();
 
     // Process each ticket
     userTickets.forEach((ticket: Ticket) => {
@@ -425,6 +499,11 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
       // Skip tickets whose date range doesn't cover the target day
       // (handles tirage tickets: date..dateTo, Sundays excluded)
       if (!ticketCoversDate(ticket, targetDate)) return;
+
+      if (ticket.userName) names.add(ticket.userName);
+      if (ticket.code) codes.add(ticket.code);
+
+      const ticketTimestamp = ticket.timestamp ? new Date(ticket.timestamp) : new Date();
 
       // Handle both modern `items` and legacy `numbers`/`prices` arrays
       const itemsToProcess = (ticket.items && ticket.items.length > 0)
@@ -448,25 +527,14 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
         totalOriginalItems++;
 
         // Calculate payout for this item
-        const ticketNumber: TicketNumber = {
-          number: item.number,
-          ticketId: ticket.ticketId,
-          itemIndex,
-          coinIndex: 0,
-          price: item.price,
-          timestamp: ticket.timestamp ? new Date(ticket.timestamp) : new Date(),
-          userId: ticket.code || '',
-          userName: ticket.userName,
-        };
-        payoutTotal += calculateTicketPayout(ticketNumber.number, ticketNumber.price, winningNumber);
+        payoutTotal += calculateTicketPayout(item.number, item.price, winningNumber);
 
         // Split the original item's price into denomination values (cached per price)
         const coinValues = splitPriceValues(item.price);
-        const itemTimestamp = ticket.timestamp ? new Date(ticket.timestamp) : new Date();
 
         // Add each "coin" to the correct denomination sheet
         coinValues.forEach((value, coinIndex) => {
-          const sheet = newDistribution.sheets.find((s: PriceSheet) => s.denomination === value);
+          const sheet = sheetsByDenom.get(value);
           if (sheet) {
             sheet.numbers.push({
               itemIndex,
@@ -474,7 +542,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
               number: item.number,
               ticketId: ticket.ticketId,
               price: value,
-              timestamp: itemTimestamp,
+              timestamp: ticketTimestamp,
               userId: ticket.code || '',
               userName: ticket.userName,
             });
@@ -493,37 +561,59 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
     newDistribution.globalTotal = globalTotal;
     newDistribution.totalCount = totalOriginalItems;
 
-    return { distribution: newDistribution, totalPayout: payoutTotal };
+    return {
+      distribution: newDistribution,
+      totalPayout: payoutTotal,
+      allNames: Array.from(names),
+      allCodes: Array.from(codes),
+    };
   }, [userTickets, loading, selectedDate, winningNumber, splitPriceValues]);
 
   const distribution = distributionResult?.distribution ?? {
-    date: [
-      selectedDate.getFullYear(),
-      String(selectedDate.getMonth() + 1).padStart(2, '0'),
-      String(selectedDate.getDate()).padStart(2, '0'),
-    ].join('-'),
+    date: selectedDateString,
     sheets: PRICE_DENOMINATIONS.map(denomination => ({ denomination, numbers: [], total: 0, count: 0 })),
     globalTotal: 0,
     totalCount: 0,
   };
   const totalPayout = distributionResult?.totalPayout ?? 0;
 
-  // AGGREGATE NAME/REFERENCE FOR HEADER ROW
-  // Format selected date as YYYY-MM-DD in local timezone for consistent comparison
-  const selectedDateString = `${selectedDate.getFullYear()}-${String(selectedDate.getMonth() + 1).padStart(2, '0')}-${String(selectedDate.getDate()).padStart(2, '0')}`;
-
-  const ticketsForDate = useMemo(
-    () => userTickets.filter(ticket => ticketCoversDate(ticket, selectedDateString)),
-    [userTickets, selectedDateString]
-  );
-
-  const allNames = Array.from(new Set(ticketsForDate.map(t => t.userName).filter(Boolean)));
-  const allCodes = Array.from(new Set(ticketsForDate.map(t => t.code).filter(Boolean)));
+  const allNames = distributionResult?.allNames ?? [];
+  const allCodes = distributionResult?.allCodes ?? [];
   const displayName = allNames.length === 1 ? allNames[0] : (allNames.length > 1 ? 'Multiple' : '');
   const displayCode = allCodes.length === 1 ? allCodes[0] : (allCodes.length > 1 ? 'Multiple' : '');
 
+  const openTicketDetail = useCallback((ticketId: string) => {
+    const ticket = ticketsById.get(ticketId);
+    if (ticket) {
+      setSelectedTicket(ticket);
+      setModalVisible(true);
+    }
+  }, [ticketsById]);
+
+  const renderColumnItem = useCallback(({ item: number }: { item: TicketNumber }) => {
+    const winType = getTicketWinType(number.number, winningNumber);
+    const itemStyle = [
+      styles.itemContainer,
+      winType === 'exact' ? styles.winningItem : (winType === 'partial' ? styles.partialWinningItem : null)
+    ];
+    return (
+      <TouchableOpacity
+        style={itemStyle}
+        onPress={() => openTicketDetail(number.ticketId)}
+        onLongPress={() => openTicketDetail(number.ticketId)}
+      >
+        <ThemedText style={styles.itemText}>
+          <ThemedText style={styles.itemNumberText}>{number.number}</ThemedText>
+        </ThemedText>
+        {number.userName && (
+          <ThemedText style={styles.itemSubText}>{number.userName}</ThemedText>
+        )}
+      </TouchableOpacity>
+    );
+  }, [openTicketDetail, winningNumber]);
+
   return (
-    <ScrollView style={[styles.container, isLandscape && styles.containerLandscape]} showsVerticalScrollIndicator={true}>
+    <View style={[styles.container, isLandscape && styles.containerLandscape]}>
       {/* Compact Header */}
       <View style={[styles.headerContainer, isLandscape && styles.headerContainerLandscape]}>
         <View style={[styles.headerTop, isLandscape && styles.headerTopLandscape]}>
@@ -624,41 +714,18 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
                           {sheet.denomination} DH
                         </ThemedText>
                       </View>
-                      <ScrollView
+                      <FlatList
                         style={[styles.itemsScrollContainer, isLandscape && styles.itemsScrollContainerLandscape]}
+                        contentContainerStyle={styles.itemsContainer}
+                        data={columnNumbers}
+                        keyExtractor={number => `${number.ticketId}-${number.itemIndex}-${number.coinIndex}`}
+                        renderItem={renderColumnItem}
                         showsVerticalScrollIndicator={true}
-                      >
-                        <View style={styles.itemsContainer}>
-                          {columnNumbers.map(number => {
-                            const ticket = ticketsById.get(number.ticketId);
-                            const winType = getTicketWinType(number.number, winningNumber);
-                            const itemStyle = [
-                              styles.itemContainer,
-                              winType === 'exact' ? styles.winningItem : (winType === 'partial' ? styles.partialWinningItem : null)
-                            ];
-
-                            return (
-                              <TouchableOpacity
-                                key={`${number.ticketId}-${number.itemIndex}-${number.coinIndex}`}
-                                style={itemStyle}
-                                onLongPress={() => {
-                                  if (ticket) {
-                                    setSelectedTicket(ticket);
-                                    setModalVisible(true);
-                                  }
-                                }}
-                              >
-                                <ThemedText style={styles.itemText}>
-                                  <ThemedText style={styles.itemNumberText}>{number.number}</ThemedText>
-                                </ThemedText>
-                                {number.userName && (
-                                  <ThemedText style={styles.itemSubText}>{number.userName}</ThemedText>
-                                )}
-                              </TouchableOpacity>
-                            );
-                          })}
-                        </View>
-                      </ScrollView>
+                        initialNumToRender={20}
+                        maxToRenderPerBatch={20}
+                        windowSize={5}
+                        removeClippedSubviews={Platform.OS === 'android'}
+                      />
                       <View style={[styles.columnFooter, isLandscape && styles.columnFooterLandscape]}>
                         <ThemedText style={[styles.columnFooterText, isLandscape && styles.columnFooterTextLandscape]}>
                           {(columnNumbers.length * sheet.denomination).toFixed(2)} DH
@@ -683,7 +750,7 @@ const PriceDistribution: React.FC<Props> = ({ date = new Date() }) => {
           setSelectedTicket(null);
         }}
       />
-    </ScrollView>
+    </View>
   );
 };
 

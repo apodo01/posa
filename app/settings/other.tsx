@@ -1,9 +1,9 @@
 import DateTimePicker from '@react-native-community/datetimepicker';
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { ActivityIndicator, Alert, ScrollView, StyleSheet, Switch, Text, TouchableOpacity, View } from 'react-native';
 import { setReceiverFullscreen, useReceiverFullscreen } from '@/services/receiverDisplaySettings';
 import { authStore } from '../../services/auth/store';
-import { useTickets } from '../../hooks/useTickets';
+import { ticketRepository } from '../../data/ticketRepository';
 import { useThermalPrinter } from '../../hooks/useThermalPrinter';
 import PrinterDeviceList from '../../components/PrinterDeviceList';
 import { AppPalette } from '@/constants/Colors';
@@ -14,7 +14,6 @@ export default function OtherSettingsScreen() {
   const [selectedDate, setSelectedDate] = useState(new Date());
   const isAdmin = authStore.getSession().role === 'admin';
   const receiverFullscreen = useReceiverFullscreen();
-  const { fetchTicketsByCode } = useTickets();
 
   // Thermal printer hook
   const {
@@ -27,13 +26,6 @@ export default function OtherSettingsScreen() {
     disconnect,
     printTicket,
   } = useThermalPrinter();
-
-  useEffect(() => {
-    const id = setInterval(() => {
-      void authStore.tick();
-    }, 1000);
-    return () => clearInterval(id);
-  }, []);
 
   const handleFetchTickets = async () => {
     try {
@@ -48,7 +40,7 @@ export default function OtherSettingsScreen() {
       }
 
       console.log(`Fetching tickets for code ${userCode} on ${selectedDate.toLocaleDateString()}`);
-      const result = await fetchTicketsByCode(userCode, selectedDate);
+      const result = await ticketRepository.fetchAndStoreTicketsByCode(userCode, selectedDate);
 
       Alert.alert(
         'Success',

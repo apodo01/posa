@@ -72,15 +72,16 @@ const MonthlyAgenda: React.FC<MonthlyAgendaProps> = ({ onNumberAdded }) => {
   const isLandscape = orientation === 'landscape';
 
   useEffect(() => {
-    const id = setInterval(() => {
+    const syncSession = () => {
       const code = authStore.getSession().code;
       setSessionCode(code);
       if (code !== '001') {
         setSelectedDate(null);
         setInputNumber('');
       }
-    }, 1000);
-    return () => clearInterval(id);
+    };
+    syncSession();
+    return authStore.subscribe(syncSession);
   }, []);
 
   const fetchNumbers = useCallback(() => (

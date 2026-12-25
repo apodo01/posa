@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Ticket } from '../models/Ticket';
 import { ticketRepository } from '../data/ticketRepository';
 import { authStore } from '../services/auth/store';
@@ -8,18 +8,26 @@ export function useTickets() {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const generationRef = useRef(0);
+  const mountedRef = useRef(false);
 
   // Load tickets
   const loadTickets = useCallback(async () => {
+    const requestId = ++generationRef.current;
     try {
       setLoading(true);
       setError(null);
       const data = await ticketRepository.getAllTickets();
+      if (!mountedRef.current || requestId !== generationRef.current) return;
       setTickets(data);
     } catch (err) {
-      setError(err instanceof Error ? err : new Error('Failed to load tickets'));
+      if (mountedRef.current && requestId === generationRef.current) {
+        setError(err instanceof Error ? err : new Error('Failed to load tickets'));
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === generationRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -89,52 +97,63 @@ export function useTickets() {
     }
   }, []);
 
-  // Subscription logic (fixed async handling)
+  // Subscription logic: subscribe immediately so no events are missed or leaked on unmount
   useEffect(() => {
-    let isMounted = true;
+    const genRef = generationRef;
+    mountedRef.current = true;
+    const unsubscribe = ticketRepository.subscribe((eventType, ticket) => {
+      if (!mountedRef.current) return;
 
-    const loadAndSubscribe = async () => {
-      await loadTickets();
-      
-      const unsubscribe = ticketRepository.subscribe((eventType, ticket) => {
-        if (!isMounted || !ticket) return;
+      if (eventType === 'load') {
+        void loadTickets();
+        return;
+      }
+      if (!ticket) return;
 
-        switch (eventType) {
-          case 'create':
-            setTickets(prev => {
-              if (prev.some(t => t.ticketId === ticket.ticketId)) return prev;
-              const updated = [...prev, ticket];
-              return updated.sort((a, b) => {
-                const timeA = a.timestamp || new Date(a.date + ' ' + a.time).getTime();
-                const timeB = b.timestamp || new Date(b.date + ' ' + b.time).getTime();
-                return timeB - timeA;
-              });
+      switch (eventType) {
+        case 'create':
+          setTickets(prev => {
+            if (prev.some(t => t.ticketId === ticket.ticketId)) return prev;
+            const updated = [...prev, ticket];
+            return updated.sort((a, b) => {
+              const timeA = a.timestamp || new Date(a.date + ' ' + a.time).getTime();
+              const timeB = b.timestamp || new Date(b.date + ' ' + b.time).getTime();
+              return timeB - timeA;
             });
-            break;
-          case 'update':
-            setTickets(prev => 
-              prev.map(t => t.ticketId === ticket.ticketId ? ticket : t)
-            );
-            break;
-          case 'delete':
-            setTickets(prev => 
-              prev.filter(t => t.ticketId !== ticket.ticketId)
-            );
-            break;
-          case 'load':
-            loadTickets();
-            break;
-        }
-      });
+          });
+          break;
+        case 'update':
+          setTickets(prev =>
+            prev.map(t => t.ticketId === ticket.ticketId ? ticket : t)
+          );
+          break;
+        case 'delete':
+          setTickets(prev =>
+            prev.filter(t => t.ticketId !== ticket.ticketId)
+          );
+          break;
+      }
+    });
 
-      return unsubscribe;
-    };
-
-    const cleanupPromise = loadAndSubscribe();
+    const initialRequest = ++genRef.current;
+    void ticketRepository.getAllTickets().then(data => {
+      if (!mountedRef.current || initialRequest !== genRef.current) return;
+      setTickets(data);
+      setError(null);
+    }).catch(err => {
+      if (mountedRef.current && initialRequest === genRef.current) {
+        setError(err instanceof Error ? err : new Error('Failed to load tickets'));
+      }
+    }).finally(() => {
+      if (mountedRef.current && initialRequest === genRef.current) {
+        setLoading(false);
+      }
+    });
 
     return () => {
-      isMounted = false;
-      cleanupPromise.then(unsubscribe => unsubscribe?.());
+      mountedRef.current = false;
+      genRef.current++;
+      unsubscribe();
     };
   }, [loadTickets]);
 
@@ -152,7 +171,9 @@ export function useTickets() {
     deleteTicket: useCallback(async (ticketId: string) => {
       return ticketRepository.deleteTicket(ticketId);
     }, []),
-    getTicketById: ticketRepository.getTicketById,
+    getTicketById: useCallback(async (ticketId: string) => {
+      return ticketRepository.getTicketById(ticketId);
+    }, []),
     filterTickets,
     verifyQRCode
   };

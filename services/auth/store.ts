@@ -38,6 +38,17 @@ const MEMORY: Session = {
 let initializationPromise: Promise<void> | null = null;
 let adminPinWritePromise: Promise<void> | null = null;
 let activePin: string | null = null;
+const sessionListeners = new Set<() => void>();
+
+function notifySessionListeners() {
+  sessionListeners.forEach(listener => {
+    try {
+      listener();
+    } catch (error) {
+      console.error('[AuthStore] Session listener failed:', error);
+    }
+  });
+}
 
 async function generateHexToken(byteCount = 16): Promise<string> {
   const bytes = await Crypto.getRandomBytesAsync(byteCount);
@@ -129,6 +140,13 @@ export const authStore = {
     return { ...MEMORY };
   },
 
+  subscribe(listener: () => void): () => void {
+    sessionListeners.add(listener);
+    return () => {
+      sessionListeners.delete(listener);
+    };
+  },
+
   async getTicketSyncCredentials(): Promise<{ code: string; pin: string }> {
     if (MEMORY.locked || !MEMORY.role || !MEMORY.code || !activePin) {
       throw new Error('An active PIN-authenticated session is required to sync tickets');
@@ -150,6 +168,7 @@ export const authStore = {
     MEMORY.adminElevated = false;
     activePin = null;
     MEMORY.locked = false;
+    notifySessionListeners();
   },
 
   // Enhanced PIN authentication with explicit local-first, then Supabase fallback logic
@@ -346,6 +365,7 @@ export const authStore = {
       MEMORY.failCount = 0;
       MEMORY.locked = false;
       activePin = pin;
+      notifySessionListeners();
     }
     return result;
   },
@@ -402,6 +422,7 @@ export const authStore = {
     const inputHash = await hashPin(pin, salt);
     if (inputHash !== hash) return this.fail();
     MEMORY.adminElevated = true;
+    notifySessionListeners();
     return true;
   },
 

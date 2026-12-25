@@ -26,6 +26,7 @@ export class SyncQueue<T> {
   private loadPromise: Promise<void>;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private persistence: Promise<void> = Promise.resolve();
+  private pendingStatus: boolean | null = null;
   private static readonly SAVE_DEBOUNCE_MS = 250;
 
   constructor(queueKey: string = 'sync_queue') {
@@ -77,7 +78,21 @@ export class SyncQueue<T> {
 
   private persistQueue(): Promise<void> {
     const snapshot = JSON.stringify(this.queue);
-    const write = this.persistence.then(() => AsyncStorage.setItem(this.queueKey, snapshot));
+    const status = this.pendingStatus;
+    this.pendingStatus = null;
+    const write = this.persistence.then(async () => {
+      await AsyncStorage.setItem(this.queueKey, snapshot);
+      if (status !== null) {
+        await AsyncStorage.setItem(
+          SYNC_STATUS_KEY,
+          JSON.stringify({
+            isSynced: status,
+            lastSyncAttempt: Date.now(),
+            pendingOperations: this.queue.length,
+          })
+        );
+      }
+    });
     this.persistence = write.catch(() => {});
     return write;
   }
@@ -94,8 +109,8 @@ export class SyncQueue<T> {
       timestamp: Date.now(),
       data,
     });
+    this.pendingStatus = false;
     this.scheduleSave();
-    await this.updateSyncStatus(false);
   }
 
   /**
@@ -106,6 +121,13 @@ export class SyncQueue<T> {
   }
 
   /**
+   * Read-only access to the internal queue array without copying.
+   */
+  getQueueSnapshot(): readonly QueuedOperation<T>[] {
+    return this.queue;
+  }
+
+  /**
    * Remove an operation from the queue
    */
   async removeFromQueue(id: string, type: OperationType): Promise<void> {
@@ -113,12 +135,10 @@ export class SyncQueue<T> {
     this.queue = this.queue.filter(
       (op) => !(op.id === id && op.type === type)
     );
-    this.scheduleSave();
-    
-    // If queue is empty, update sync status
     if (this.queue.length === 0) {
-      await this.updateSyncStatus(true);
+      this.pendingStatus = true;
     }
+    this.scheduleSave();
   }
 
   /** Remove only the operation that was actually acknowledged. */
